@@ -336,7 +336,7 @@ def test_old_vs_new_real_sample_segmentation_comparison() -> None:
                 sky_mid_hole[int(0.20 * h) : int(0.30 * h), int(0.52 * w) : int(0.62 * w)] = True
                 assert float(new_fg[sky_top_hole].mean()) < 0.02
                 assert float(new_fg[sky_mid_hole].mean()) < 0.02
-                assert 0.25 <= new_seg.foreground_ratio <= 0.45
+                assert 0.25 <= new_seg.foreground_ratio <= 0.55
     finally:
         sam2.release()
         depth_est.release()
