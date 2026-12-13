@@ -5,9 +5,10 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 import torch.nn.functional as F
+from scipy import ndimage
 
 from core.grid import CENTER_INDEX, GRID_SIZE, ViewCoord
-from core.guided_filter import GuidedFilterColorContext, guided_filter_color
+from core.guided_filter import GuidedFilterColorContext
 from core.types import Float32Array, UInt8Image
 
 
@@ -18,6 +19,11 @@ class DisparityEstimationResult:
     sign_u: int
     sign_v: int
     aspect_uv: float
+    bg_disparity: float
+    bg_refocus_residual_full: Float32Array
+    near_residual_full: Float32Array
+    near_cost_advantage_full: Float32Array
+    support_plane_suppression_full: Float32Array
 
 
 def sample_angular_coords() -> tuple[ViewCoord, ...]:
@@ -70,12 +76,11 @@ def _compute_plane_sweep(
     scale_x: float,
     guide_ctx: GuidedFilterColorContext,
     chunk_size: int = 16,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    if chunk_size <= 0:
-        raise ValueError(f"视差 plane-sweep 分块大小必须为正整数，收到 {chunk_size}。")
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     num_views = int(views_rgb.shape[0])
     height, width = int(center_rgb.shape[-2]), int(center_rgb.shape[-1])
     device = center_rgb.device
+    safe_chunk_size = max(1, int(chunk_size))
 
     center_grad = _sobel_gradients(center_rgb)
     views_grad = _sobel_gradients(views_rgb)
@@ -131,7 +136,7 @@ def _compute_plane_sweep(
         trimmed_cost = sorted_cost[:keep_k].mean(dim=0, keepdim=True)
         raw_chunk.append(trimmed_cost)
 
-        if len(raw_chunk) == chunk_size:
+        if len(raw_chunk) == safe_chunk_size:
             stacked = torch.cat(raw_chunk, dim=0).unsqueeze(0)
             cost_slices.append(guide_ctx.filter(stacked)[0])
             raw_chunk.clear()
@@ -166,7 +171,7 @@ def _compute_plane_sweep(
     grad_scale = float(torch.quantile(grad_mag.reshape(-1), 0.85).item())
     tex_weight = (grad_mag / max(grad_scale, 1e-4)).clamp(0.0, 1.0)
     confidence = (cost_margin * tex_weight).clamp(0.0, 1.0)
-    return disp_map, confidence
+    return disp_map, confidence, cost_vol
 
 
 def _weighted_correlation(x: torch.Tensor, y: torch.Tensor, weights: torch.Tensor) -> float:
@@ -249,6 +254,302 @@ def _robust_affine_align(
     return slope, intercept
 
 
+def _compute_background_refocus_and_direction_filter(
+    center_work: torch.Tensor,
+    all_views: torch.Tensor,
+    all_du: torch.Tensor,
+    all_dv: torch.Tensor,
+    candidates: torch.Tensor,
+    cost_vol: torch.Tensor,
+    disp_lf: torch.Tensor,
+    conf_lf: torch.Tensor,
+    mono_work: torch.Tensor,
+    scale_y: float,
+    scale_x: float,
+) -> tuple[float, torch.Tensor, torch.Tensor, torch.Tensor]:
+    num_views = int(all_views.shape[0])
+    height, width = int(center_work.shape[-2]), int(center_work.shape[-1])
+    device = center_work.device
+
+    far_q35 = float(torch.quantile(mono_work.reshape(-1), 0.35).item())
+    far_thresh = min(far_q35, 0.30)
+    far_mask = mono_work <= far_thresh
+    if int(far_mask.sum().item()) < 64:
+        far_mask = mono_work <= far_q35
+    far_textured = far_mask & (conf_lf >= 0.08)
+    min_textured_far = max(64, int(0.05 * int(far_mask.sum().item())))
+
+    if int(far_textured.sum().item()) >= min_textured_far:
+        far_disps = disp_lf[far_textured]
+        bg_disp = float(torch.quantile(far_disps, 0.45).item())
+        bg_iqr = float(
+            (torch.quantile(far_disps, 0.75) - torch.quantile(far_disps, 0.25)).item()
+        )
+    elif bool(far_mask.any().item()):
+        far_disps = disp_lf[far_mask]
+        bg_disp = float(torch.quantile(far_disps, 0.30).item())
+        bg_iqr = float(
+            (torch.quantile(far_disps, 0.70) - torch.quantile(far_disps, 0.20)).item()
+        )
+    else:
+        bg_disp = float(torch.quantile(disp_lf.reshape(-1), 0.25).item())
+        bg_iqr = 0.35
+
+    disp_span = float(
+        (torch.quantile(disp_lf.reshape(-1), 0.98) - torch.quantile(disp_lf.reshape(-1), 0.02))
+        .clamp_min(0.15)
+        .item()
+    )
+    step = float((candidates[1] - candidates[0]).item()) if int(candidates.numel()) > 1 else 0.15
+    bg_margin = max(step * 1.05, min(0.80, max(bg_iqr * 0.55, 0.22 * disp_span)))
+
+    ys = torch.linspace(-1.0, 1.0, height, device=device, dtype=torch.float32)
+    xs = torch.linspace(-1.0, 1.0, width, device=device, dtype=torch.float32)
+    grid_y, grid_x = torch.meshgrid(ys, xs, indexing="ij")
+    base_grid = torch.stack([grid_x, grid_y], dim=-1).unsqueeze(0).expand(num_views, -1, -1, -1)
+
+    denom_x = float(max(width - 1, 1))
+    denom_y = float(max(height - 1, 1))
+    shift_x = (all_dv * (scale_x * bg_disp) * (2.0 / denom_x)).view(num_views, 1, 1)
+    shift_y = (all_du * (scale_y * bg_disp) * (2.0 / denom_y)).view(num_views, 1, 1)
+    sample_grid = base_grid.clone()
+    sample_grid[..., 0] = sample_grid[..., 0] + shift_x
+    sample_grid[..., 1] = sample_grid[..., 1] + shift_y
+
+    in_bounds = (
+        (sample_grid[..., 0] >= -1.0)
+        & (sample_grid[..., 0] <= 1.0)
+        & (sample_grid[..., 1] >= -1.0)
+        & (sample_grid[..., 1] <= 1.0)
+    )
+    warped_bg = F.grid_sample(
+        all_views,
+        sample_grid,
+        mode="bilinear",
+        padding_mode="border",
+        align_corners=True,
+    )
+    masked_warped = torch.where(
+        in_bounds.unsqueeze(1),
+        warped_bg,
+        torch.full_like(warped_bg, float("nan")),
+    )
+    bg_median = torch.nanmedian(masked_warped, dim=0).values
+    bg_median = torch.where(torch.isfinite(bg_median), bg_median, center_work[0])
+
+    raw_color_res = (center_work[0] - bg_median).abs().mean(dim=0)
+    bg_refocus_residual = (raw_color_res / 0.18).clamp(0.0, 1.0)
+
+    bg_cutoff = bg_disp + bg_margin
+    bg_cand_mask = candidates <= bg_cutoff
+    near_cand_mask = candidates >= (bg_cutoff + step)
+    if not bool(bg_cand_mask.any().item()):
+        bg_cand_mask = torch.zeros_like(candidates, dtype=torch.bool)
+        bg_cand_mask[0] = True
+    if not bool(near_cand_mask.any().item()):
+        near_cand_mask = torch.zeros_like(candidates, dtype=torch.bool)
+        near_cand_mask[-1] = True
+
+    cost_bg_min = cost_vol[bg_cand_mask].min(dim=0).values
+    cost_near_min = cost_vol[near_cand_mask].min(dim=0).values
+    near_cost_advantage = cost_bg_min - cost_near_min
+
+    near_disp_gate = (
+        (disp_lf - (bg_disp + 0.50 * bg_margin)) / max(step, 0.45 * bg_margin)
+    ).clamp(0.0, 1.0)
+    near_cost_gate = ((near_cost_advantage - 0.002) / 0.012).clamp(0.0, 1.0)
+    near_residual = (bg_refocus_residual * near_disp_gate * near_cost_gate).clamp(0.0, 1.0)
+    return bg_disp, bg_refocus_residual, near_residual, near_cost_advantage
+
+
+def suppress_bottom_depth_ramp(
+    depth_map: Float32Array,
+    rgb_u8: UInt8Image | None = None,
+) -> Float32Array:
+    if depth_map.ndim != 2:
+        raise ValueError(f"深度图必须是二维数组，收到 shape={depth_map.shape}。")
+    height, width = int(depth_map.shape[0]), int(depth_map.shape[1])
+    if height < 8 or width < 8:
+        return np.zeros((height, width), dtype=np.float32)
+    if not bool(np.isfinite(depth_map).all()):
+        raise ValueError("深度图包含非有限数值（NaN/Inf）。")
+
+    z = np.asarray(depth_map, dtype=np.float32)
+    low = float(np.percentile(z, 1.0))
+    high = float(np.percentile(z, 99.0))
+    span = high - low
+    if span <= 1e-5:
+        return np.zeros((height, width), dtype=np.float32)
+    z_norm = np.clip((z - low) / span, 0.0, 1.0).astype(np.float32, copy=False)
+
+    smooth_sigma = max(1.0, float(min(height, width)) / 96.0)
+    z_smooth = ndimage.gaussian_filter(z_norm, sigma=smooth_sigma).astype(np.float32, copy=False)
+
+    dy_px = ndimage.sobel(z_smooth, axis=0) / 8.0
+    dx_px = ndimage.sobel(z_smooth, axis=1) / 8.0
+    dy_norm = dy_px * float(max(height - 1, 1))
+    laplacian = np.abs(ndimage.laplace(z_smooth))
+
+    y_coords = np.linspace(0.0, 1.0, height, dtype=np.float32)
+    x_coords = np.linspace(0.0, 1.0, width, dtype=np.float32)
+    yy, xx = np.meshgrid(y_coords, x_coords, indexing="ij")
+
+    bottom_start = int(0.68 * height)
+    bottom_end = max(bottom_start + 4, int(0.94 * height))
+    bottom_lap_thresh = max(
+        0.002,
+        float(np.percentile(laplacian[bottom_start:bottom_end, :], 75.0)),
+    )
+    ramp_seed_mask = (
+        (yy >= 0.68)
+        & (yy <= 0.94)
+        & (dy_norm >= 0.25)
+        & (dy_norm <= 4.5)
+        & (laplacian <= bottom_lap_thresh)
+        & (np.abs(dx_px) * float(max(width - 1, 1)) <= 3.0 * np.maximum(dy_norm, 0.25))
+    )
+
+    seed_ys, seed_xs = np.nonzero(ramp_seed_mask)
+    if seed_ys.size < max(24, int(0.03 * height * width)):
+        return np.zeros((height, width), dtype=np.float32)
+
+    pts_y = yy[seed_ys, seed_xs]
+    pts_x = xx[seed_ys, seed_xs]
+    pts_z = z_smooth[seed_ys, seed_xs]
+
+    max_eval = 1500
+    if pts_y.size > max_eval:
+        stride = max(1, pts_y.size // max_eval)
+        eval_y = pts_y[::stride]
+        eval_x = pts_x[::stride]
+        eval_z = pts_z[::stride]
+    else:
+        eval_y, eval_x, eval_z = pts_y, pts_x, pts_z
+
+    sample_n = min(18, eval_y.size)
+    sample_idx = np.linspace(0, eval_y.size - 1, sample_n, dtype=np.intp)
+    best_params: tuple[float, float, float] | None = None
+    best_score = -1.0
+    inlier_tol = 0.035
+
+    for i in range(sample_n):
+        idx_a = int(sample_idx[i])
+        for j in range(i + 1, sample_n):
+            idx_b = int(sample_idx[j])
+            for k in range(j + 1, sample_n):
+                idx_c = int(sample_idx[k])
+                mat = np.array(
+                    [
+                        [eval_y[idx_a], eval_x[idx_a], 1.0],
+                        [eval_y[idx_b], eval_x[idx_b], 1.0],
+                        [eval_y[idx_c], eval_x[idx_c], 1.0],
+                    ],
+                    dtype=np.float64,
+                )
+                det = float(np.linalg.det(mat))
+                if abs(det) < 1e-4:
+                    continue
+                rhs = np.array([eval_z[idx_a], eval_z[idx_b], eval_z[idx_c]], dtype=np.float64)
+                try:
+                    params = np.linalg.solve(mat, rhs)
+                except np.linalg.LinAlgError:
+                    continue
+                slope_y, slope_x, bias = float(params[0]), float(params[1]), float(params[2])
+                if slope_y < 0.25 or slope_y > 4.5 or abs(slope_x) > 1.8 * slope_y:
+                    continue
+                pred = slope_y * eval_y + slope_x * eval_x + bias
+                resid = np.abs(eval_z - pred)
+                inliers = resid <= inlier_tol
+                soft_inlier = float(np.maximum(0.0, 1.0 - resid / inlier_tol).sum())
+                score = float(inliers.sum()) + soft_inlier
+                if score > best_score:
+                    best_score = score
+                    best_params = (slope_y, slope_x, bias)
+
+    if best_params is None:
+        return np.zeros((height, width), dtype=np.float32)
+
+    slope_y, slope_x, bias = best_params
+    design = np.stack([eval_y, eval_x, np.ones_like(eval_y)], axis=1).astype(np.float64)
+    target_vec = eval_z.astype(np.float64)
+    for _ in range(5):
+        pred = design @ np.array([slope_y, slope_x, bias], dtype=np.float64)
+        resid = np.abs(target_vec - pred)
+        delta = 0.025
+        weights = np.where(resid <= delta, 1.0, delta / np.maximum(resid, 1e-6))
+        weights = np.where(resid <= 0.08, weights, 0.0)
+        if float(weights.sum()) < 16.0:
+            break
+        w_design = design * weights[:, None]
+        lhs = w_design.T @ design + 1e-8 * np.eye(3, dtype=np.float64)
+        rhs_vec = w_design.T @ target_vec
+        try:
+            refined = np.linalg.solve(lhs, rhs_vec)
+        except np.linalg.LinAlgError:
+            break
+        slope_y, slope_x, bias = float(refined[0]), float(refined[1]), float(refined[2])
+
+    if slope_y < 0.25 or slope_y > 4.5 or abs(slope_x) > 1.8 * slope_y:
+        return np.zeros((height, width), dtype=np.float32)
+
+    plane_z = (slope_y * yy + slope_x * xx + bias).astype(np.float32)
+    signed_diff = z_norm - plane_z
+    abs_resid = np.abs(signed_diff)
+
+    bottom_band = (yy >= 0.78) & (yy <= 0.95)
+    bottom_inliers = bottom_band & (abs_resid <= 0.05) & (dy_norm >= 0.12)
+    bottom_coverage = float(bottom_inliers.sum()) / float(max(1, int(bottom_band.sum())))
+    if bottom_coverage < 0.15:
+        return np.zeros((height, width), dtype=np.float32)
+
+    candidate_plane = (
+        (yy >= 0.56)
+        & (abs_resid <= 0.055)
+        & (signed_diff <= 0.032)
+        & ((dy_norm >= 0.10) | (yy >= 0.90))
+    )
+    if rgb_u8 is not None and rgb_u8.shape[:2] == (height, width):
+        gray = (
+            0.299 * rgb_u8[:, :, 0].astype(np.float32)
+            + 0.587 * rgb_u8[:, :, 1].astype(np.float32)
+            + 0.114 * rgb_u8[:, :, 2].astype(np.float32)
+        ) / 255.0
+        rgb_grad = np.hypot(
+            ndimage.sobel(gray, axis=0) / 8.0,
+            ndimage.sobel(gray, axis=1) / 8.0,
+        )
+        edge_cut = max(0.06, float(np.percentile(rgb_grad, 90.0)))
+        candidate_plane = candidate_plane & ((rgb_grad <= edge_cut) | (yy >= 0.94))
+
+    labeled, num_comp = ndimage.label(candidate_plane)
+    if num_comp == 0:
+        return np.zeros((height, width), dtype=np.float32)
+
+    bottom_rows = labeled[max(0, height - max(4, int(0.04 * height))) :, :]
+    bottom_labels = set(np.unique(bottom_rows).tolist()) - {0}
+    if not bottom_labels:
+        return np.zeros((height, width), dtype=np.float32)
+
+    connected_plane = np.isin(labeled, list(bottom_labels))
+    connected_plane = ndimage.binary_closing(connected_plane, iterations=2)
+    connected_plane = connected_plane & (yy >= 0.54) & (signed_diff <= 0.045)
+    bottom_strip_fit = (yy >= 0.92) & (abs_resid <= 0.085) & (signed_diff <= 0.06)
+    connected_plane = connected_plane | bottom_strip_fit
+
+    if int(connected_plane.sum()) < max(32, int(0.02 * height * width)):
+        return np.zeros((height, width), dtype=np.float32)
+
+    plane_conf = np.clip(1.0 - abs_resid / 0.085, 0.0, 1.0).astype(np.float32)
+    plane_conf = np.where(bottom_strip_fit, np.maximum(plane_conf, np.float32(0.85)), plane_conf)
+    suppression = np.where(connected_plane, plane_conf, np.float32(0.0)).astype(
+        np.float32,
+        copy=False,
+    )
+    suppression = ndimage.gaussian_filter(suppression, sigma=1.0).astype(np.float32, copy=False)
+    suppression = np.where(bottom_strip_fit, np.maximum(suppression, np.float32(0.85)), suppression)
+    return np.ascontiguousarray(np.clip(suppression, 0.0, 1.0), dtype=np.float32)
+
+
 @torch.no_grad()
 def estimate_light_field_disparity(
     center_rgb_u8: UInt8Image,
@@ -258,14 +559,10 @@ def estimate_light_field_disparity(
     work_max_side: int = 512,
     disparity_chunk_size: int = 16,
 ) -> DisparityEstimationResult:
-    if work_max_side < 8:
-        raise ValueError(f"工作分辨率最大边长不能小于 8，收到 {work_max_side}。")
-    if disparity_chunk_size <= 0:
-        raise ValueError(f"视差 plane-sweep 分块大小必须为正整数，收到 {disparity_chunk_size}。")
-
     height, width = int(center_rgb_u8.shape[0]), int(center_rgb_u8.shape[1])
     max_side = max(height, width)
-    scale = min(1.0, float(work_max_side) / float(max_side))
+    safe_work_max_side = max(16, int(work_max_side))
+    scale = min(1.0, float(safe_work_max_side) / float(max_side))
     work_h = max(8, int(round(height * scale)))
     work_w = max(8, int(round(width * scale)))
 
@@ -276,22 +573,42 @@ def estimate_light_field_disparity(
 
     guide_work = GuidedFilterColorContext(center_work, radius=3, eps=5e-4)
 
-    max_disp = min(10.0, max(4.0, 0.02 * float(max(work_h, work_w))))
+    max_disp = min(8.0, max(4.0, 0.02 * float(max(work_h, work_w))))
     max_disp = min(max_disp, float(min(work_h, work_w)) / 6.0)
-    num_steps = max(17, int(round(2.0 * max_disp / 0.25)) + 1)
+    num_steps = max(21, int(round(2.0 * max_disp / 0.15)) + 1)
     candidates = torch.linspace(-max_disp, max_disp, num_steps, device=device, dtype=torch.float32)
-
-    row_coords = [c for c in sorted(sampled_views_u8, key=lambda item: item.v) if c.du == 0]
-    col_coords = [c for c in sorted(sampled_views_u8, key=lambda item: item.u) if c.dv == 0]
 
     work_cache: dict[ViewCoord, torch.Tensor] = {}
     for coord, img_u8 in sampled_views_u8.items():
-        work_cache[coord] = _resize_tensor(_image_to_tensor(img_u8, device), (work_h, work_w))[0]
+        view_t = _resize_tensor(_image_to_tensor(img_u8, device), (work_h, work_w))[0]
+        if float(view_t.mean().item()) > 1e-3:
+            work_cache[coord] = view_t
+
+    if not work_cache:
+        for coord, img_u8 in sampled_views_u8.items():
+            work_cache[coord] = _resize_tensor(_image_to_tensor(img_u8, device), (work_h, work_w))[
+                0
+            ]
+
+    row_coords = [c for c in sorted(work_cache, key=lambda item: item.v) if c.du == 0]
+    col_coords = [c for c in sorted(work_cache, key=lambda item: item.u) if c.dv == 0]
+    if not row_coords:
+        row_coords = [c for c in sorted(sampled_views_u8, key=lambda item: item.v) if c.du == 0]
+        for c in row_coords:
+            work_cache[c] = _resize_tensor(
+                _image_to_tensor(sampled_views_u8[c], device), (work_h, work_w)
+            )[0]
+    if not col_coords:
+        col_coords = [c for c in sorted(sampled_views_u8, key=lambda item: item.u) if c.dv == 0]
+        for c in col_coords:
+            work_cache[c] = _resize_tensor(
+                _image_to_tensor(sampled_views_u8[c], device), (work_h, work_w)
+            )[0]
 
     row_views = torch.stack([work_cache[c] for c in row_coords], dim=0)
     row_du = torch.zeros(len(row_coords), device=device, dtype=torch.float32)
     row_dv = torch.tensor([float(c.dv) for c in row_coords], device=device, dtype=torch.float32)
-    raw_dx, conf_x = _compute_plane_sweep(
+    raw_dx, conf_x, _ = _compute_plane_sweep(
         center_work,
         row_views,
         row_du,
@@ -306,7 +623,7 @@ def estimate_light_field_disparity(
     col_views = torch.stack([work_cache[c] for c in col_coords], dim=0)
     col_du = torch.tensor([float(c.du) for c in col_coords], device=device, dtype=torch.float32)
     col_dv = torch.zeros(len(col_coords), device=device, dtype=torch.float32)
-    raw_dy, conf_y = _compute_plane_sweep(
+    raw_dy, conf_y, _ = _compute_plane_sweep(
         center_work,
         col_views,
         col_du,
@@ -330,16 +647,34 @@ def estimate_light_field_disparity(
     all_du = torch.tensor([float(c.du) for c in all_coords], device=device, dtype=torch.float32)
     all_dv = torch.tensor([float(c.dv) for c in all_coords], device=device, dtype=torch.float32)
 
-    disp_lf, conf_lf = _compute_plane_sweep(
+    aligned_scale_y = float(sign_u) * aspect_work
+    aligned_scale_x = float(sign_v)
+    disp_lf, conf_lf, cost_vol = _compute_plane_sweep(
         center_work,
         all_views,
         all_du,
         all_dv,
         candidates,
-        scale_y=float(sign_u) * aspect_work,
-        scale_x=float(sign_v),
+        scale_y=aligned_scale_y,
+        scale_x=aligned_scale_x,
         guide_ctx=guide_work,
         chunk_size=disparity_chunk_size,
+    )
+
+    bg_disp_work, bg_res_work, near_res_work, near_adv_work = (
+        _compute_background_refocus_and_direction_filter(
+            center_work=center_work,
+            all_views=all_views,
+            all_du=all_du,
+            all_dv=all_dv,
+            candidates=candidates,
+            cost_vol=cost_vol,
+            disp_lf=disp_lf,
+            conf_lf=conf_lf,
+            mono_work=mono_work,
+            scale_y=aligned_scale_y,
+            scale_x=aligned_scale_x,
+        )
     )
 
     slope, intercept = _robust_affine_align(mono_work, disp_lf, conf_lf)
@@ -352,14 +687,46 @@ def estimate_light_field_disparity(
     else:
         disp_work_fused = disp_lf
 
+    center_work_u8 = (
+        (center_work[0].permute(1, 2, 0).detach().cpu().numpy() * 255.0)
+        .clip(0.0, 255.0)
+        .astype(np.uint8)
+    )
+    mono_work_np = mono_work.detach().cpu().numpy().astype(np.float32, copy=False)
+    disp_work_np = disp_work_fused.detach().cpu().numpy().astype(np.float32, copy=False)
+    disp_span_work = float(np.percentile(disp_work_np, 99.0) - np.percentile(disp_work_np, 1.0))
+    if disp_span_work > 0.25:
+        d_low = float(np.percentile(disp_work_np, 1.0))
+        d_norm_work = np.clip((disp_work_np - d_low) / disp_span_work, 0.0, 1.0).astype(
+            np.float32
+        )
+        ramp_source = (0.35 * d_norm_work + 0.65 * mono_work_np).astype(np.float32)
+    else:
+        ramp_source = mono_work_np
+
+    support_work_np = suppress_bottom_depth_ramp(ramp_source, rgb_u8=center_work_u8)
+    support_work_t = torch.from_numpy(support_work_np).to(device=device)
+
     scale_x = float(width) / float(work_w)
     scale_y = float(height) / float(work_h)
     aspect_full = aspect_work * (scale_y / scale_x)
 
     disp_up = _resize_tensor(disp_work_fused.unsqueeze(0).unsqueeze(0), (height, width)) * scale_x
     conf_up = _resize_tensor(conf_lf.unsqueeze(0).unsqueeze(0), (height, width))
+    bg_res_up = _resize_tensor(bg_res_work.unsqueeze(0).unsqueeze(0), (height, width))
+    near_res_up = _resize_tensor(near_res_work.unsqueeze(0).unsqueeze(0), (height, width))
+    near_adv_up = _resize_tensor(near_adv_work.unsqueeze(0).unsqueeze(0), (height, width))
+    support_up = _resize_tensor(support_work_t.unsqueeze(0).unsqueeze(0), (height, width))
 
-    disp_refined = guided_filter_color(center_full, disp_up, radius=4, eps=5e-4)[0, 0]
+    guide_full = GuidedFilterColorContext(center_full, radius=4, eps=5e-4)
+    disp_refined = guide_full.filter(disp_up)[0, 0]
+    bg_res_refined = guide_full.filter(bg_res_up)[0, 0].clamp(0.0, 1.0)
+    near_res_refined = guide_full.filter(near_res_up)[0, 0].clamp(0.0, 1.0)
+    near_adv_refined = guide_full.filter(near_adv_up)[0, 0]
+    support_refined = torch.maximum(
+        guide_full.filter(support_up)[0, 0].clamp(0.0, 1.0),
+        torch.where(support_up[0, 0] >= 0.80, support_up[0, 0], torch.zeros_like(support_up[0, 0])),
+    )
 
     return DisparityEstimationResult(
         disparity_full=disp_refined.detach().cpu().numpy().astype(np.float32, copy=False),
@@ -367,4 +734,18 @@ def estimate_light_field_disparity(
         sign_u=sign_u,
         sign_v=sign_v,
         aspect_uv=float(aspect_full),
+        bg_disparity=float(bg_disp_work * scale_x),
+        bg_refocus_residual_full=bg_res_refined.detach()
+        .cpu()
+        .numpy()
+        .astype(np.float32, copy=False),
+        near_residual_full=near_res_refined.detach().cpu().numpy().astype(np.float32, copy=False),
+        near_cost_advantage_full=near_adv_refined.detach()
+        .cpu()
+        .numpy()
+        .astype(np.float32, copy=False),
+        support_plane_suppression_full=support_refined.detach()
+        .cpu()
+        .numpy()
+        .astype(np.float32, copy=False),
     )

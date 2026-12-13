@@ -32,6 +32,7 @@ from core.types import (
     ManifestInspector,
     ManifestWriter,
     MaskMode,
+    MaskPromptSegmenter,
     MaskReader,
     MaskWriter,
     PreviewArtifact,
@@ -43,6 +44,15 @@ from core.types import (
     SceneRunResult,
     UInt8Image,
 )
+
+
+def _release_adapter_cache(adapter: object | None, device: torch.device) -> None:
+    if adapter is not None:
+        release_fn = getattr(adapter, "release", None)
+        if callable(release_fn):
+            release_fn()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
 
 
 def _propagate_and_write_scene(
@@ -178,6 +188,7 @@ def run_scene(
     profile: ProfileName = "auto",
     hardware_profile: HardwareProfile | None = None,
     physical_vram_gib: float | None = None,
+    sam2_segmenter: MaskPromptSegmenter | None = None,
 ) -> SceneRunResult:
     resolved_profile = (
         hardware_profile
@@ -195,6 +206,7 @@ def run_scene(
         center_coord = ViewCoord(u=CENTER_INDEX, v=CENTER_INDEX)
         center_rgb = reader.read_view(scene_name, center_coord)
         mono_closeness = depth_estimator.predict_closeness(center_rgb)
+        _release_adapter_cache(depth_estimator, device)
 
         sampled_views: dict[ViewCoord, UInt8Image] = {
             coord: reader.read_view(scene_name, coord) for coord in sample_angular_coords()
@@ -207,15 +219,23 @@ def run_scene(
             work_max_side=resolved_profile.work_max_side,
             disparity_chunk_size=resolved_profile.disparity_chunk_size,
         )
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
         seg_result = segment_center_occlusion(
             center_rgb_u8=center_rgb,
             disparity_full=disp_result.disparity_full,
             mono_closeness=mono_closeness,
             device=device,
+            confidence_full=disp_result.confidence_full,
+            bg_disparity=disp_result.bg_disparity,
+            bg_refocus_residual=disp_result.bg_refocus_residual_full,
+            near_residual=disp_result.near_residual_full,
+            near_cost_advantage=disp_result.near_cost_advantage_full,
+            support_plane_suppression=disp_result.support_plane_suppression_full,
+            sam2_segmenter=sam2_segmenter,
         )
-        if device.type == "cuda":
-            torch.cuda.empty_cache()
+        _release_adapter_cache(sam2_segmenter, device)
 
         return _propagate_and_write_scene(
             scene_name=scene_name,
@@ -233,8 +253,8 @@ def run_scene(
             refined=False,
         )
     finally:
-        if device.type == "cuda":
-            torch.cuda.empty_cache()
+        _release_adapter_cache(sam2_segmenter, device)
+        _release_adapter_cache(depth_estimator, device)
 
 
 def refine_scene(
@@ -291,9 +311,10 @@ def refine_scene(
             disparity_full=disp_result.disparity_full,
             mono_closeness=mono_closeness,
             device=device,
+            confidence_full=disp_result.confidence_full,
+            bg_disparity=disp_result.bg_disparity,
         )
-        if device.type == "cuda":
-            torch.cuda.empty_cache()
+        _release_adapter_cache(depth_estimator, device)
 
         run_result = _propagate_and_write_scene(
             scene_name=scene_name,
@@ -331,6 +352,7 @@ def run_batch(
     profile: ProfileName = "auto",
     hardware_profile: HardwareProfile | None = None,
     physical_vram_gib: float | None = None,
+    sam2_segmenter: MaskPromptSegmenter | None = None,
 ) -> list[SceneRunResult]:
     scenes = reader.list_scenes()
     if not scenes:
@@ -349,6 +371,7 @@ def run_batch(
             profile=profile,
             hardware_profile=hardware_profile,
             physical_vram_gib=physical_vram_gib,
+            sam2_segmenter=sam2_segmenter,
         )
         for scene_name in scenes
     ]

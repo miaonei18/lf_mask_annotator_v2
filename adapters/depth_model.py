@@ -61,6 +61,13 @@ class DepthAnythingV2Adapter:
         self._model = self._model.to(device=self.device, dtype=model_dtype)
         self._model.eval()
 
+    def release(self) -> None:
+        if self._model is not None:
+            self._model = None
+        self._processor = None
+        if self.device.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
     @torch.no_grad()
     def predict_closeness(self, image_rgb: UInt8Image) -> Float32Array:
         self._ensure_loaded()
