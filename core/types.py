@@ -8,6 +8,7 @@ from numpy.typing import NDArray
 
 from core.grid import ViewCoord
 
+MaskKind = Literal["binary", "soft"]
 MaskMode = Literal["binary", "soft", "both"]
 ProfileName = Literal["auto"]
 
@@ -88,8 +89,55 @@ class MaskWriter(Protocol):
         self,
         scene_name: str,
         coord: ViewCoord,
-        mask_kind: Literal["binary", "soft"],
+        mask_kind: MaskKind,
         mask_u8: UInt8Image,
     ) -> None: ...
 
     def write_meta(self, scene_name: str, result: SceneRunResult) -> None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class PreviewArtifact:
+    mask_kind: MaskKind
+    center_filename: str
+    center_width: int
+    center_height: int
+    grid_filename: str
+    grid_width: int
+    grid_height: int
+
+
+@dataclass(frozen=True, slots=True)
+class ScenePreviewResult:
+    scene_name: str
+    width: int
+    height: int
+    mask_kinds: tuple[MaskKind, ...]
+    artifacts: tuple[PreviewArtifact, ...]
+    elapsed_seconds: float
+
+
+class MaskReader(Protocol):
+    def list_output_scenes(self) -> list[str]: ...
+
+    def detect_mask_kinds(self, scene_name: str) -> tuple[MaskKind, ...]: ...
+
+    def read_mask(
+        self,
+        scene_name: str,
+        coord: ViewCoord,
+        mask_kind: MaskKind,
+        expected_width: int,
+        expected_height: int,
+    ) -> UInt8Image: ...
+
+
+class PreviewWriter(Protocol):
+    def prepare_preview(self, scene_name: str) -> None: ...
+
+    def write_preview(
+        self,
+        scene_name: str,
+        filename: str,
+        image_rgb: UInt8Image,
+    ) -> None: ...

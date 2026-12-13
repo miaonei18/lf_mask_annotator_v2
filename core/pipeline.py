@@ -7,14 +7,19 @@ import torch
 
 from core.disparity import estimate_light_field_disparity, sample_angular_coords
 from core.grid import CENTER_INDEX, GRID_SIZE, InputValidationError, ViewCoord, expected_view_coords
+from core.preview import build_multiview_preview, preview_sample_coords, render_mask_overlay
 from core.propagation import compute_shifted_iou, propagate_mask_to_view, soft_to_uint8
 from core.segmentation import segment_center_occlusion
 from core.types import (
     DepthEstimator,
     LightFieldSceneReader,
     MaskMode,
+    MaskReader,
     MaskWriter,
+    PreviewArtifact,
+    PreviewWriter,
     ProfileName,
+    ScenePreviewResult,
     SceneRunResult,
     UInt8Image,
 )
@@ -168,4 +173,116 @@ def run_batch(
             profile=profile,
         )
         for scene_name in scenes
+    ]
+
+
+def generate_scene_preview(
+    scene_name: str,
+    reader: LightFieldSceneReader,
+    mask_reader: MaskReader,
+    preview_writer: PreviewWriter,
+) -> ScenePreviewResult:
+    start_time = time.perf_counter()
+    meta = reader.inspect_scene(scene_name)
+    mask_kinds = mask_reader.detect_mask_kinds(scene_name)
+
+    sample_coords = preview_sample_coords()
+    center_coord = ViewCoord(u=CENTER_INDEX, v=CENTER_INDEX)
+    sampled_views: dict[ViewCoord, UInt8Image] = {
+        coord: reader.read_view(scene_name, coord) for coord in sample_coords
+    }
+    center_rgb = sampled_views[center_coord]
+
+    preview_writer.prepare_preview(scene_name)
+
+    artifacts: list[PreviewArtifact] = []
+    for kind in mask_kinds:
+        sampled_masks: dict[ViewCoord, UInt8Image] = {
+            coord: mask_reader.read_mask(
+                scene_name=scene_name,
+                coord=coord,
+                mask_kind=kind,
+                expected_width=meta.width,
+                expected_height=meta.height,
+            )
+            for coord in sample_coords
+        }
+
+        center_overlay = render_mask_overlay(
+            image_rgb=center_rgb,
+            mask_u8=sampled_masks[center_coord],
+            mask_kind=kind,
+        )
+        center_filename = f"07_07_overlay_{kind}.png"
+        preview_writer.write_preview(scene_name, center_filename, center_overlay)
+
+        grid_overlay = build_multiview_preview(
+            views_rgb=sampled_views,
+            masks_u8=sampled_masks,
+            mask_kind=kind,
+        )
+        grid_filename = f"multiview_grid_{kind}.png"
+        preview_writer.write_preview(scene_name, grid_filename, grid_overlay)
+
+        artifacts.append(
+            PreviewArtifact(
+                mask_kind=kind,
+                center_filename=center_filename,
+                center_width=int(center_overlay.shape[1]),
+                center_height=int(center_overlay.shape[0]),
+                grid_filename=grid_filename,
+                grid_width=int(grid_overlay.shape[1]),
+                grid_height=int(grid_overlay.shape[0]),
+            )
+        )
+
+    elapsed = time.perf_counter() - start_time
+    return ScenePreviewResult(
+        scene_name=scene_name,
+        width=meta.width,
+        height=meta.height,
+        mask_kinds=mask_kinds,
+        artifacts=tuple(artifacts),
+        elapsed_seconds=elapsed,
+    )
+
+
+def generate_batch_previews(
+    reader: LightFieldSceneReader,
+    mask_reader: MaskReader,
+    preview_writer: PreviewWriter,
+) -> list[ScenePreviewResult]:
+    input_scenes = reader.list_scenes()
+    if not input_scenes:
+        raise InputValidationError(
+            "输入目录下未找到任何光场场景子目录。请将 15×15 PNG 阵列放入 input/<场景名>/ 后重试。"
+        )
+    output_scenes = mask_reader.list_output_scenes()
+
+    missing_input = sorted(set(output_scenes) - set(input_scenes))
+    if missing_input:
+        raise InputValidationError(
+            f"输出目录存在缺少对应输入原图的场景：{'、'.join(missing_input)}。"
+            "请补齐对应 input/<场景名>/ 目录后再导出预览图。"
+        )
+
+    missing_output = sorted(set(input_scenes) - set(output_scenes))
+    if missing_output:
+        raise InputValidationError(
+            f"以下输入场景缺少对应掩码输出目录：{'、'.join(missing_output)}。"
+            "请先运行分割命令生成掩码后再导出预览图。"
+        )
+
+    for scene_name in input_scenes:
+        reader.inspect_scene(scene_name)
+        mask_reader.detect_mask_kinds(scene_name)
+
+    return [
+        generate_scene_preview(
+            scene_name=scene_name,
+            reader=reader,
+            mask_reader=mask_reader,
+            preview_writer=preview_writer,
+        )
+        for scene_name in input_scenes
     ]

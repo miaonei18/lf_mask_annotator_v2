@@ -6,10 +6,14 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import cast
 
-from adapters.depth_model import DepthAnythingV2Adapter
-from adapters.filesystem import FileSystemMaskWriter, FileSystemSceneReader
+from adapters.filesystem import (
+    FileSystemMaskReader,
+    FileSystemMaskWriter,
+    FileSystemPreviewWriter,
+    FileSystemSceneReader,
+)
 from core.grid import InputValidationError
-from core.pipeline import run_batch, select_device
+from core.pipeline import generate_batch_previews, run_batch, select_device
 from core.types import MaskMode, ProfileName
 
 
@@ -44,6 +48,23 @@ def _build_parser() -> argparse.ArgumentParser:
         default="auto",
         help="运行档位（F1 阶段支持 auto）",
     )
+
+    preview_parser = subparsers.add_parser(
+        "preview",
+        help="导出中心视角叠加图与 5×5 多视角拼接预览图（F2）",
+    )
+    preview_parser.add_argument(
+        "--input",
+        type=Path,
+        default=Path("input"),
+        help="输入根目录，包含原始 15×15 场景子目录",
+    )
+    preview_parser.add_argument(
+        "--output",
+        type=Path,
+        default=Path("output"),
+        help="输出根目录，读取已有掩码并写入 <场景>/preview/",
+    )
     return parser
 
 
@@ -53,6 +74,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         if args.command == "run":
+            from adapters.depth_model import DepthAnythingV2Adapter
+
             profile = cast(ProfileName, args.profile)
             device = select_device(profile)
             mask_mode = cast(MaskMode, args.mask_mode)
@@ -77,6 +100,30 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f"前景占比={item.foreground_ratio:.3f} "
                     f"跨视角一致性={item.cross_view_consistency:.4f} "
                     f"耗时={item.elapsed_seconds:.2f}s 峰值显存={item.peak_vram_mb:.1f}MB",
+                    flush=True,
+                )
+            return 0
+        if args.command == "preview":
+            reader = FileSystemSceneReader(args.input)
+            mask_reader = FileSystemMaskReader(args.output)
+            preview_writer = FileSystemPreviewWriter(args.output)
+
+            preview_results = generate_batch_previews(
+                reader=reader,
+                mask_reader=mask_reader,
+                preview_writer=preview_writer,
+            )
+            for preview in preview_results:
+                artifact_summary = "，".join(
+                    f"{art.mask_kind}[中心={art.center_filename}"
+                    f"({art.center_width}x{art.center_height}), "
+                    f"网格={art.grid_filename}({art.grid_width}x{art.grid_height})]"
+                    for art in preview.artifacts
+                )
+                print(
+                    f"[预览完成] 场景={preview.scene_name} 原图={preview.width}x{preview.height} "
+                    f"网格=(0,3,7,11,14)x(0,3,7,11,14) 产物={artifact_summary} "
+                    f"耗时={preview.elapsed_seconds:.2f}s",
                     flush=True,
                 )
             return 0
