@@ -14,7 +14,7 @@
 
 | 编号 | 功能名 | 启动命令及输入输出位置 | 真实运行判定标准 | 状态 |
 | --- | --- | --- | --- | --- |
-| F1 | 批量遮挡分割 | `uv run python -m cli.main run --input input --output output --mask-mode both --profile auto`（模式可选 `binary`/`soft`/`both`）；读 `input/<场景>/00_00.png`~`14_14.png`，写 `output/<场景>/binary/`、`soft/` | 当 `input/` 放入公开真实 15×15 PNG 阵列并运行命令时，应全程不暂停且不改动 `input/`，在 `output/<同名场景>/` 生成张数与分辨率严格一致、遮挡背景正确区分且跨视角位移连续的二值或软过渡掩码 | TODO |
+| F1 | 批量遮挡分割 | `uv run python -m cli.main run --input input --output output --mask-mode both --profile auto`（模式可选 `binary`/`soft`/`both`）；读 `input/<场景>/00_00.png`~`14_14.png`，写 `output/<场景>/binary/`、`soft/` | 当 `input/` 放入公开真实 15×15 PNG 阵列并运行命令时，应全程不暂停且不改动 `input/`，在 `output/<同名场景>/` 生成张数与分辨率严格一致、遮挡背景正确区分且跨视角位移连续的二值或软过渡掩码 | PASS_PUBLIC |
 | F2 | 叠加预览图导出 | `uv run python -m cli.main preview --input input --output output`；读 `input/` 与 `output/`，写 `output/<场景>/preview/` | 当对已生成掩码的 `output/` 运行命令时，应在每个 `output/<场景>/preview/` 生成中心视角叠加图及多视角拼接预览图，肉眼可直接核对遮挡边缘与视角连续性 | TODO |
 | F3 | 批处理清单导出 | `uv run python -m cli.main manifest --input input --output output`；读 `input/` 与 `output/`，写 `output/manifest.csv` | 当对已处理目录运行命令时，应在 `output/manifest.csv` 逐场景列出场景名、视角数、分辨率、掩码模式、生效显存档位、遮挡占比与异常提示，不遗漏任何输入场景 | TODO |
 | F4 | 三端显存档位切换 | `uv run python -m cli.main run --input input --output output --mask-mode binary --profile 8g`（支持 `auto`/`8g`/`12g`/`48g`）；读 `input/`，写 `output/` | 当指定 `8g`/`12g`/`48g` 或 `auto` 运行真实样本时，应自动检测显存或按档位控制批大小与精度且稳定跑完不显存溢出，并在清单中记录实际生效档位 | TODO |
