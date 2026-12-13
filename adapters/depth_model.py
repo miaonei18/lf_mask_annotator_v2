@@ -8,9 +8,10 @@ import torch.nn.functional as F
 from PIL import Image
 from transformers import AutoImageProcessor, AutoModelForDepthEstimation
 
+from core.profiles import MODEL_ID_8G, HardwareProfile, PrecisionMode
 from core.types import Float32Array, UInt8Image
 
-DEFAULT_DEPTH_MODEL_ID = "depth-anything/Depth-Anything-V2-Small-hf"
+DEFAULT_DEPTH_MODEL_ID = MODEL_ID_8G
 
 
 class DepthAnythingV2Adapter:
@@ -18,11 +19,23 @@ class DepthAnythingV2Adapter:
         self,
         model_id: str = DEFAULT_DEPTH_MODEL_ID,
         device: torch.device | None = None,
+        precision: PrecisionMode = "fp32",
     ) -> None:
         self.model_id = model_id
         self.device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.precision: PrecisionMode = (
+            precision if self.device.type == "cuda" and precision == "fp16" else "fp32"
+        )
         self._processor: Any = None
         self._model: Any = None
+
+    @classmethod
+    def from_profile(cls, profile: HardwareProfile) -> DepthAnythingV2Adapter:
+        return cls(
+            model_id=profile.model_id,
+            device=torch.device(profile.device_type),
+            precision=profile.precision,
+        )
 
     def _ensure_loaded(self) -> None:
         if self._processor is not None and self._model is not None:
@@ -40,7 +53,12 @@ class DepthAnythingV2Adapter:
             self._processor = AutoImageProcessor.from_pretrained(self.model_id)
             self._model = AutoModelForDepthEstimation.from_pretrained(self.model_id)
 
-        self._model = self._model.to(self.device)
+        model_dtype = (
+            torch.float16
+            if self.device.type == "cuda" and self.precision == "fp16"
+            else torch.float32
+        )
+        self._model = self._model.to(device=self.device, dtype=model_dtype)
         self._model.eval()
 
     @torch.no_grad()
@@ -49,10 +67,21 @@ class DepthAnythingV2Adapter:
         height, width = int(image_rgb.shape[0]), int(image_rgb.shape[1])
         pil_img = Image.fromarray(image_rgb, mode="RGB")
         inputs = self._processor(images=pil_img, return_tensors="pt")
-        pixel_values = inputs["pixel_values"].to(self.device)
+        use_fp16 = self.device.type == "cuda" and self.precision == "fp16"
+        input_dtype = torch.float16 if use_fp16 else torch.float32
+        pixel_values = inputs["pixel_values"].to(device=self.device, dtype=input_dtype)
 
-        outputs = self._model(pixel_values=pixel_values)
-        pred_depth: torch.Tensor = outputs.predicted_depth
+        if self.device.type == "cuda":
+            with torch.amp.autocast(
+                device_type="cuda",
+                dtype=torch.float16,
+                enabled=use_fp16,
+            ):
+                outputs = self._model(pixel_values=pixel_values)
+        else:
+            outputs = self._model(pixel_values=pixel_values)
+
+        pred_depth: torch.Tensor = outputs.predicted_depth.float()
         resized = F.interpolate(
             pred_depth.unsqueeze(1),
             size=(height, width),

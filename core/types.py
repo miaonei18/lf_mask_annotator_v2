@@ -8,10 +8,13 @@ from numpy.typing import NDArray
 
 from core.grid import ViewCoord
 from core.manifest import SceneManifestObservation
+from core.profiles import EffectiveProfileName as EffectiveProfileName
+from core.profiles import HardwareProfile as HardwareProfile
+from core.profiles import PrecisionMode as PrecisionMode
+from core.profiles import ProfileName as ProfileName
 
 MaskKind = Literal["binary", "soft"]
 MaskMode = Literal["binary", "soft", "both"]
-ProfileName = Literal["auto"]
 
 UInt8Image = NDArray[np.uint8]
 Float32Array = NDArray[np.float32]
@@ -32,8 +35,14 @@ class SceneRunResult:
     width: int
     height: int
     mask_mode: MaskMode
-    effective_profile: ProfileName
+    requested_profile: ProfileName
+    effective_profile: EffectiveProfileName
     device: str
+    model_id: str
+    precision: PrecisionMode
+    work_max_side: int
+    disparity_chunk_size: int
+    view_batch_size: int
     disparity_sign_u: int
     disparity_sign_v: int
     aspect_uv: float
@@ -55,8 +64,14 @@ class SceneRunResult:
             "width": self.width,
             "height": self.height,
             "mask_mode": self.mask_mode,
+            "requested_profile": self.requested_profile,
             "effective_profile": self.effective_profile,
             "device": self.device,
+            "model_id": self.model_id,
+            "precision": self.precision,
+            "work_max_side": self.work_max_side,
+            "disparity_chunk_size": self.disparity_chunk_size,
+            "view_batch_size": self.view_batch_size,
             "disparity_sign_u": self.disparity_sign_u,
             "disparity_sign_v": self.disparity_sign_v,
             "aspect_uv": round(self.aspect_uv, 4),

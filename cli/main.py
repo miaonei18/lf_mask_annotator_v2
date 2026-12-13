@@ -19,8 +19,8 @@ from core.pipeline import (
     export_batch_manifest,
     generate_batch_previews,
     run_batch,
-    select_device,
 )
+from core.profiles import VALID_REQUESTED_PROFILES
 from core.types import MaskMode, ProfileName
 
 
@@ -31,7 +31,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    run_parser = subparsers.add_parser("run", help="批量执行 15×15 光场遮挡分割（F1）")
+    run_parser = subparsers.add_parser("run", help="批量执行 15×15 光场遮挡分割（F1/F4）")
     run_parser.add_argument(
         "--input",
         type=Path,
@@ -52,8 +52,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     run_parser.add_argument(
         "--profile",
+        choices=VALID_REQUESTED_PROFILES,
         default="auto",
-        help="运行档位（F1 阶段支持 auto）",
+        help="显存档位：auto（自动探测）、8g、12g 或 48g",
     )
 
     preview_parser = subparsers.add_parser(
@@ -99,27 +100,33 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.command == "run":
             from adapters.depth_model import DepthAnythingV2Adapter
+            from adapters.hardware import detect_hardware_profile
 
-            profile = cast(ProfileName, args.profile)
-            device = select_device(profile)
+            requested_profile = cast(ProfileName, args.profile)
+            hw_profile, capabilities = detect_hardware_profile(requested_profile)
             mask_mode = cast(MaskMode, args.mask_mode)
 
             reader = FileSystemSceneReader(args.input)
             writer = FileSystemMaskWriter(args.output)
-            depth_estimator = DepthAnythingV2Adapter(device=device)
+            depth_estimator = DepthAnythingV2Adapter.from_profile(hw_profile)
 
             results = run_batch(
                 reader=reader,
                 writer=writer,
                 depth_estimator=depth_estimator,
                 mask_mode=mask_mode,
-                profile=profile,
+                profile=requested_profile,
+                hardware_profile=hw_profile,
+                physical_vram_gib=capabilities.total_vram_gib,
             )
             for item in results:
+                model_short = item.model_id.rsplit("/", 1)[-1]
                 print(
                     f"[完成] 场景={item.scene_name} 视角={item.view_count} "
                     f"分辨率={item.width}x{item.height} 模式={item.mask_mode} "
-                    f"档位={item.effective_profile}({item.device}) "
+                    f"档位={item.effective_profile}(请求={item.requested_profile},"
+                    f"{item.device},{item.precision}) "
+                    f"模型={model_short} "
                     f"视差方向=({item.disparity_sign_u:+d},{item.disparity_sign_v:+d}) "
                     f"前景占比={item.foreground_ratio:.3f} "
                     f"跨视角一致性={item.cross_view_consistency:.4f} "

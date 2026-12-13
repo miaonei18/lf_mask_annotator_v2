@@ -176,17 +176,21 @@ def test_cli_rejects_missing_view_and_unsupported_profile(
     assert "缺少" in err_missing
     assert "14_14.png" in err_missing
 
-    code_profile = cli_main(
-        [
-            "run",
-            "--input",
-            str(input_root),
-            "--output",
-            str(output_root),
-            "--profile",
-            "8g",
-        ]
-    )
+    with pytest.raises(SystemExit) as exc_info:
+        cli_main(
+            [
+                "run",
+                "--input",
+                str(input_root),
+                "--output",
+                str(output_root),
+                "--profile",
+                "24g",
+            ]
+        )
     err_profile = capsys.readouterr().err
-    assert code_profile == 2
+    assert exc_info.value.code == 2
     assert "auto" in err_profile
+    assert "8g" in err_profile
+    assert "12g" in err_profile
+    assert "48g" in err_profile

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -9,45 +11,15 @@ from core.guided_filter import guided_filter_color
 from core.types import Float32Array, UInt8Image
 
 
-@torch.no_grad()
-def propagate_mask_to_view(
-    center_soft_mask: Float32Array,
-    propagation_disparity: Float32Array,
-    closeness_norm: Float32Array,
-    coord: ViewCoord,
-    sign_u: int,
-    sign_v: int,
-    aspect_uv: float,
-    device: torch.device,
-    target_rgb_u8: UInt8Image | None = None,
-) -> tuple[Float32Array, UInt8Image]:
-    if coord.du == 0 and coord.dv == 0:
-        soft_clamped = np.clip(center_soft_mask, 0.0, 1.0).astype(np.float32, copy=False)
-        binary_u8 = np.where(soft_clamped >= 0.5, np.uint8(255), np.uint8(0)).astype(
-            np.uint8,
-            copy=False,
-        )
-        return soft_clamped, binary_u8
-
-    height, width = int(center_soft_mask.shape[0]), int(center_soft_mask.shape[1])
-    disp_t = torch.from_numpy(np.ascontiguousarray(propagation_disparity, dtype=np.float32)).to(
-        device
-    )
-    close_t = torch.from_numpy(np.ascontiguousarray(closeness_norm, dtype=np.float32)).to(device)
-    soft_t = torch.from_numpy(np.ascontiguousarray(center_soft_mask, dtype=np.float32)).to(device)
-
-    dx_t = disp_t * float(sign_v * coord.dv)
-    dy_t = disp_t * float(sign_u * coord.du) * float(aspect_uv)
-
-    max_shift = float(max(dx_t.abs().max().item(), dy_t.abs().max().item()))
-    if max_shift <= 1e-6:
-        soft_clamped = np.clip(center_soft_mask, 0.0, 1.0).astype(np.float32, copy=False)
-        binary_u8 = np.where(soft_clamped >= 0.5, np.uint8(255), np.uint8(0)).astype(
-            np.uint8,
-            copy=False,
-        )
-        return soft_clamped, binary_u8
-
+def _splat_displacement_field(
+    dx_t: torch.Tensor,
+    dy_t: torch.Tensor,
+    close_t: torch.Tensor,
+    height: int,
+    width: int,
+    max_shift: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    device = dx_t.device
     pad = min(max(height, width), int(np.ceil(max_shift)) + 2)
     dx_pad = F.pad(dx_t.unsqueeze(0).unsqueeze(0), (pad, pad, pad, pad), mode="replicate")[0, 0]
     dy_pad = F.pad(dy_t.unsqueeze(0).unsqueeze(0), (pad, pad, pad, pad), mode="replicate")[0, 0]
@@ -108,56 +80,177 @@ def propagate_mask_to_view(
         height, width
     )
     coverage = accum_cov.view(height, width)
+    return target_dx, target_dy, coverage
+
+
+@torch.no_grad()
+def propagate_masks_batch(
+    center_soft_mask: Float32Array,
+    propagation_disparity: Float32Array,
+    closeness_norm: Float32Array,
+    coords: Sequence[ViewCoord],
+    sign_u: int,
+    sign_v: int,
+    aspect_uv: float,
+    device: torch.device,
+    target_rgbs_u8: Sequence[UInt8Image | None] | None = None,
+) -> list[tuple[Float32Array, UInt8Image]]:
+    if not coords:
+        return []
+    rgbs: Sequence[UInt8Image | None] = (
+        target_rgbs_u8 if target_rgbs_u8 is not None else [None] * len(coords)
+    )
+    if len(rgbs) != len(coords):
+        raise ValueError(
+            f"目标视角图像数量（{len(rgbs)}）与视角坐标数量（{len(coords)}）不一致。"
+        )
+
+    identity_soft = np.clip(center_soft_mask, 0.0, 1.0).astype(np.float32, copy=False)
+    identity_bin = np.where(identity_soft >= 0.5, np.uint8(255), np.uint8(0)).astype(
+        np.uint8,
+        copy=False,
+    )
+
+    results: list[tuple[Float32Array, UInt8Image] | None] = [None] * len(coords)
+    pending_indices: list[int] = []
+    for idx, coord in enumerate(coords):
+        if coord.du == 0 and coord.dv == 0:
+            results[idx] = (identity_soft.copy(), identity_bin.copy())
+        else:
+            pending_indices.append(idx)
+
+    if not pending_indices:
+        return [item for item in results if item is not None]
+
+    height, width = int(center_soft_mask.shape[0]), int(center_soft_mask.shape[1])
+    disp_t = torch.from_numpy(np.ascontiguousarray(propagation_disparity, dtype=np.float32)).to(
+        device
+    )
+    close_t = torch.from_numpy(np.ascontiguousarray(closeness_norm, dtype=np.float32)).to(device)
+    soft_t = torch.from_numpy(np.ascontiguousarray(center_soft_mask, dtype=np.float32)).to(device)
 
     out_y = torch.arange(height, device=device, dtype=torch.float32)
     out_x = torch.arange(width, device=device, dtype=torch.float32)
     oy_grid, ox_grid = torch.meshgrid(out_y, out_x, indexing="ij")
-
-    src_x = ox_grid - target_dx
-    src_y = oy_grid - target_dy
     denom_x = float(max(width - 1, 1))
     denom_y = float(max(height - 1, 1))
-    norm_grid = torch.stack(
-        [2.0 * src_x / denom_x - 1.0, 2.0 * src_y / denom_y - 1.0],
-        dim=-1,
-    ).unsqueeze(0)
 
-    pulled = F.grid_sample(
-        soft_t.unsqueeze(0).unsqueeze(0),
-        norm_grid,
-        mode="bilinear",
-        padding_mode="border",
-        align_corners=True,
-    )[0, 0]
+    active_indices: list[int] = []
+    norm_grids: list[torch.Tensor] = []
+    disoccluded_list: list[torch.Tensor] = []
+    snap_positions: list[int] = []
+    snap_rgbs: list[UInt8Image] = []
 
-    disoccluded = coverage < 0.05
-    soft_warped = torch.where(disoccluded, torch.zeros_like(pulled), pulled).clamp(0.0, 1.0)
+    for idx in pending_indices:
+        coord = coords[idx]
+        dx_t = disp_t * float(sign_v * coord.dv)
+        dy_t = disp_t * float(sign_u * coord.du) * float(aspect_uv)
+        max_shift = float(max(dx_t.abs().max().item(), dy_t.abs().max().item()))
+        if max_shift <= 1e-6:
+            results[idx] = (identity_soft.copy(), identity_bin.copy())
+            continue
 
-    if target_rgb_u8 is not None and min(height, width) >= 16:
-        target_rgb_t = (
-            torch.from_numpy(np.ascontiguousarray(target_rgb_u8, dtype=np.float32) / 255.0)
-            .permute(2, 0, 1)
-            .unsqueeze(0)
-            .to(device=device)
+        target_dx, target_dy, coverage = _splat_displacement_field(
+            dx_t=dx_t,
+            dy_t=dy_t,
+            close_t=close_t,
+            height=height,
+            width=width,
+            max_shift=max_shift,
         )
-        snapped = guided_filter_color(
-            target_rgb_t,
-            soft_warped.unsqueeze(0).unsqueeze(0),
-            radius=2,
-            eps=2e-3,
-        )[0, 0].clamp(0.0, 1.0)
-        edge_band = ((soft_warped > 0.02) & (soft_warped < 0.98)).to(torch.float32)
-        edge_band = F.max_pool2d(
-            edge_band.unsqueeze(0).unsqueeze(0),
-            kernel_size=5,
-            stride=1,
-            padding=2,
-        )[0, 0]
-        soft_warped = edge_band * snapped + (1.0 - edge_band) * soft_warped
+        src_x = ox_grid - target_dx
+        src_y = oy_grid - target_dy
+        norm_grid = torch.stack(
+            [2.0 * src_x / denom_x - 1.0, 2.0 * src_y / denom_y - 1.0],
+            dim=-1,
+        )
+        batch_pos = len(active_indices)
+        active_indices.append(idx)
+        norm_grids.append(norm_grid)
+        disoccluded_list.append(coverage < 0.05)
 
-    soft_np = soft_warped.detach().cpu().numpy().astype(np.float32, copy=False)
-    binary_u8 = np.where(soft_np >= 0.5, np.uint8(255), np.uint8(0)).astype(np.uint8, copy=False)
-    return soft_np, binary_u8
+        rgb_img = rgbs[idx]
+        if rgb_img is not None and min(height, width) >= 16:
+            snap_positions.append(batch_pos)
+            snap_rgbs.append(rgb_img)
+
+    if active_indices:
+        batch_len = len(active_indices)
+        grid_batch = torch.stack(norm_grids, dim=0)
+        disocc_batch = torch.stack(disoccluded_list, dim=0).unsqueeze(1)
+        soft_src = soft_t.unsqueeze(0).unsqueeze(0).expand(batch_len, -1, -1, -1)
+
+        pulled = F.grid_sample(
+            soft_src,
+            grid_batch,
+            mode="bilinear",
+            padding_mode="border",
+            align_corners=True,
+        )
+        soft_warped = torch.where(disocc_batch, torch.zeros_like(pulled), pulled).clamp(0.0, 1.0)
+
+        if snap_positions:
+            rgb_stack = (
+                np.stack(
+                    [np.ascontiguousarray(img, dtype=np.float32) for img in snap_rgbs],
+                    axis=0,
+                )
+                / 255.0
+            )
+            target_rgb_t = torch.from_numpy(rgb_stack).permute(0, 3, 1, 2).to(device=device)
+            snap_idx_t = torch.tensor(snap_positions, device=device, dtype=torch.long)
+            warped_subset = soft_warped.index_select(0, snap_idx_t)
+            snapped = guided_filter_color(
+                target_rgb_t,
+                warped_subset,
+                radius=2,
+                eps=2e-3,
+            ).clamp(0.0, 1.0)
+            edge_band = ((warped_subset > 0.02) & (warped_subset < 0.98)).to(torch.float32)
+            edge_band = F.max_pool2d(edge_band, kernel_size=5, stride=1, padding=2)
+            blended = edge_band * snapped + (1.0 - edge_band) * warped_subset
+            soft_warped = soft_warped.clone()
+            soft_warped.index_copy_(0, snap_idx_t, blended)
+
+        soft_np_batch = soft_warped[:, 0].detach().cpu().numpy().astype(np.float32, copy=False)
+        for batch_pos, orig_idx in enumerate(active_indices):
+            soft_np = np.ascontiguousarray(soft_np_batch[batch_pos], dtype=np.float32)
+            binary_u8 = np.where(soft_np >= 0.5, np.uint8(255), np.uint8(0)).astype(
+                np.uint8,
+                copy=False,
+            )
+            results[orig_idx] = (soft_np, binary_u8)
+
+    final_results: list[tuple[Float32Array, UInt8Image]] = []
+    for item in results:
+        assert item is not None
+        final_results.append(item)
+    return final_results
+
+
+@torch.no_grad()
+def propagate_mask_to_view(
+    center_soft_mask: Float32Array,
+    propagation_disparity: Float32Array,
+    closeness_norm: Float32Array,
+    coord: ViewCoord,
+    sign_u: int,
+    sign_v: int,
+    aspect_uv: float,
+    device: torch.device,
+    target_rgb_u8: UInt8Image | None = None,
+) -> tuple[Float32Array, UInt8Image]:
+    return propagate_masks_batch(
+        center_soft_mask=center_soft_mask,
+        propagation_disparity=propagation_disparity,
+        closeness_norm=closeness_norm,
+        coords=(coord,),
+        sign_u=sign_u,
+        sign_v=sign_v,
+        aspect_uv=aspect_uv,
+        device=device,
+        target_rgbs_u8=(target_rgb_u8,),
+    )[0]
 
 
 def soft_to_uint8(soft_mask: Float32Array) -> UInt8Image:

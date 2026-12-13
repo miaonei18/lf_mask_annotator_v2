@@ -69,7 +69,10 @@ def _compute_plane_sweep(
     scale_y: float,
     scale_x: float,
     guide_ctx: GuidedFilterColorContext,
+    chunk_size: int = 16,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    if chunk_size <= 0:
+        raise ValueError(f"视差 plane-sweep 分块大小必须为正整数，收到 {chunk_size}。")
     num_views = int(views_rgb.shape[0])
     height, width = int(center_rgb.shape[-2]), int(center_rgb.shape[-1])
     device = center_rgb.device
@@ -88,7 +91,6 @@ def _compute_plane_sweep(
     keep_k = max(2, min(num_views, (num_views + 1) // 2))
 
     cost_slices: list[torch.Tensor] = []
-    chunk_size = 16
     raw_chunk: list[torch.Tensor] = []
 
     for disp_val in candidates.tolist():
@@ -253,10 +255,17 @@ def estimate_light_field_disparity(
     sampled_views_u8: dict[ViewCoord, UInt8Image],
     mono_closeness: Float32Array,
     device: torch.device,
+    work_max_side: int = 512,
+    disparity_chunk_size: int = 16,
 ) -> DisparityEstimationResult:
+    if work_max_side < 8:
+        raise ValueError(f"工作分辨率最大边长不能小于 8，收到 {work_max_side}。")
+    if disparity_chunk_size <= 0:
+        raise ValueError(f"视差 plane-sweep 分块大小必须为正整数，收到 {disparity_chunk_size}。")
+
     height, width = int(center_rgb_u8.shape[0]), int(center_rgb_u8.shape[1])
     max_side = max(height, width)
-    scale = min(1.0, 512.0 / float(max_side))
+    scale = min(1.0, float(work_max_side) / float(max_side))
     work_h = max(8, int(round(height * scale)))
     work_w = max(8, int(round(width * scale)))
 
@@ -291,6 +300,7 @@ def estimate_light_field_disparity(
         scale_y=0.0,
         scale_x=1.0,
         guide_ctx=guide_work,
+        chunk_size=disparity_chunk_size,
     )
 
     col_views = torch.stack([work_cache[c] for c in col_coords], dim=0)
@@ -305,6 +315,7 @@ def estimate_light_field_disparity(
         scale_y=1.0,
         scale_x=0.0,
         guide_ctx=guide_work,
+        chunk_size=disparity_chunk_size,
     )
 
     corr_v = _weighted_correlation(raw_dx, mono_work, conf_x)
@@ -328,6 +339,7 @@ def estimate_light_field_disparity(
         scale_y=float(sign_u) * aspect_work,
         scale_x=float(sign_v),
         guide_ctx=guide_work,
+        chunk_size=disparity_chunk_size,
     )
 
     slope, intercept = _robust_affine_align(mono_work, disp_lf, conf_lf)

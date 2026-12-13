@@ -9,10 +9,16 @@ from core.disparity import estimate_light_field_disparity, sample_angular_coords
 from core.grid import CENTER_INDEX, GRID_SIZE, InputValidationError, ViewCoord, expected_view_coords
 from core.manifest import ManifestSummary, build_manifest_rows, format_manifest_csv
 from core.preview import build_multiview_preview, preview_sample_coords, render_mask_overlay
-from core.propagation import compute_shifted_iou, propagate_mask_to_view, soft_to_uint8
+from core.profiles import (
+    HardwareProfile,
+    compute_safe_view_batch_size,
+    resolve_hardware_profile,
+)
+from core.propagation import compute_shifted_iou, propagate_masks_batch, soft_to_uint8
 from core.segmentation import segment_center_occlusion
 from core.types import (
     DepthEstimator,
+    Float32Array,
     LightFieldSceneReader,
     ManifestInspector,
     ManifestWriter,
@@ -28,16 +34,6 @@ from core.types import (
 )
 
 
-def select_device(profile: ProfileName) -> torch.device:
-    if profile != "auto":
-        raise InputValidationError(
-            f"当前 F1 仅支持 --profile auto，收到不支持的参数：{profile}。"
-        )
-    if torch.cuda.is_available():
-        return torch.device("cuda")
-    return torch.device("cpu")
-
-
 def run_scene(
     scene_name: str,
     reader: LightFieldSceneReader,
@@ -45,111 +41,154 @@ def run_scene(
     depth_estimator: DepthEstimator,
     mask_mode: MaskMode,
     profile: ProfileName = "auto",
+    hardware_profile: HardwareProfile | None = None,
+    physical_vram_gib: float | None = None,
 ) -> SceneRunResult:
-    device = select_device(profile)
+    resolved_profile = (
+        hardware_profile
+        if hardware_profile is not None
+        else resolve_hardware_profile(profile, cuda_available=False, total_vram_gib=0.0)
+    )
+    device = torch.device(resolved_profile.device_type)
     start_time = time.perf_counter()
     if device.type == "cuda":
+        torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats(device)
 
-    meta = reader.inspect_scene(scene_name)
-    center_coord = ViewCoord(u=CENTER_INDEX, v=CENTER_INDEX)
-    center_rgb = reader.read_view(scene_name, center_coord)
-    mono_closeness = depth_estimator.predict_closeness(center_rgb)
+    try:
+        meta = reader.inspect_scene(scene_name)
+        center_coord = ViewCoord(u=CENTER_INDEX, v=CENTER_INDEX)
+        center_rgb = reader.read_view(scene_name, center_coord)
+        mono_closeness = depth_estimator.predict_closeness(center_rgb)
 
-    sampled_views: dict[ViewCoord, UInt8Image] = {
-        coord: reader.read_view(scene_name, coord) for coord in sample_angular_coords()
-    }
-    disp_result = estimate_light_field_disparity(
-        center_rgb_u8=center_rgb,
-        sampled_views_u8=sampled_views,
-        mono_closeness=mono_closeness,
-        device=device,
-    )
+        sampled_views: dict[ViewCoord, UInt8Image] = {
+            coord: reader.read_view(scene_name, coord) for coord in sample_angular_coords()
+        }
+        disp_result = estimate_light_field_disparity(
+            center_rgb_u8=center_rgb,
+            sampled_views_u8=sampled_views,
+            mono_closeness=mono_closeness,
+            device=device,
+            work_max_side=resolved_profile.work_max_side,
+            disparity_chunk_size=resolved_profile.disparity_chunk_size,
+        )
 
-    seg_result = segment_center_occlusion(
-        center_rgb_u8=center_rgb,
-        disparity_full=disp_result.disparity_full,
-        mono_closeness=mono_closeness,
-        device=device,
-    )
+        seg_result = segment_center_occlusion(
+            center_rgb_u8=center_rgb,
+            disparity_full=disp_result.disparity_full,
+            mono_closeness=mono_closeness,
+            device=device,
+        )
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
-    writer.prepare_scene(scene_name, mask_mode)
+        writer.prepare_scene(scene_name, mask_mode)
 
-    row_binaries: dict[int, UInt8Image] = {}
-    col_binaries: dict[int, UInt8Image] = {}
+        row_binaries: dict[int, UInt8Image] = {}
+        col_binaries: dict[int, UInt8Image] = {}
 
-    for coord in expected_view_coords():
-        if coord == center_coord:
-            soft_uv = seg_result.soft_mask
-            binary_uv = seg_result.binary_mask_u8
-        else:
-            target_rgb = (
-                sampled_views[coord]
-                if coord in sampled_views
-                else reader.read_view(scene_name, coord)
+        all_coords = expected_view_coords()
+        effective_batch_size = compute_safe_view_batch_size(
+            resolved_profile,
+            image_height=meta.height,
+            image_width=meta.width,
+            physical_vram_gib=physical_vram_gib,
+        )
+
+        for start in range(0, len(all_coords), effective_batch_size):
+            chunk_coords = all_coords[start : start + effective_batch_size]
+            non_center_coords = [coord for coord in chunk_coords if coord != center_coord]
+            propagated_map: dict[ViewCoord, tuple[Float32Array, UInt8Image]] = {}
+            if non_center_coords:
+                target_rgbs: list[UInt8Image | None] = [
+                    sampled_views[coord]
+                    if coord in sampled_views
+                    else reader.read_view(scene_name, coord)
+                    for coord in non_center_coords
+                ]
+                propagated_list = propagate_masks_batch(
+                    center_soft_mask=seg_result.soft_mask,
+                    propagation_disparity=seg_result.propagation_disparity,
+                    closeness_norm=seg_result.closeness_norm,
+                    coords=non_center_coords,
+                    sign_u=disp_result.sign_u,
+                    sign_v=disp_result.sign_v,
+                    aspect_uv=disp_result.aspect_uv,
+                    device=device,
+                    target_rgbs_u8=target_rgbs,
+                )
+                propagated_map = dict(zip(non_center_coords, propagated_list, strict=True))
+
+            for coord in chunk_coords:
+                if coord == center_coord:
+                    soft_uv = seg_result.soft_mask
+                    binary_uv = seg_result.binary_mask_u8
+                else:
+                    soft_uv, binary_uv = propagated_map[coord]
+
+                if mask_mode in ("binary", "both"):
+                    writer.write_mask(scene_name, coord, "binary", binary_uv)
+                if mask_mode in ("soft", "both"):
+                    writer.write_mask(scene_name, coord, "soft", soft_to_uint8(soft_uv))
+
+                if coord.u == CENTER_INDEX:
+                    row_binaries[coord.v] = binary_uv
+                if coord.v == CENTER_INDEX:
+                    col_binaries[coord.u] = binary_uv
+
+        fg_disp = seg_result.center_foreground_disparity
+        expected_dx = float(disp_result.sign_v) * fg_disp
+        expected_dy = float(disp_result.sign_u) * disp_result.aspect_uv * fg_disp
+
+        ious: list[float] = []
+        for v in range(GRID_SIZE - 1):
+            ious.append(
+                compute_shifted_iou(row_binaries[v], row_binaries[v + 1], 0.0, expected_dx)
             )
-            soft_uv, binary_uv = propagate_mask_to_view(
-                center_soft_mask=seg_result.soft_mask,
-                propagation_disparity=seg_result.propagation_disparity,
-                closeness_norm=seg_result.closeness_norm,
-                coord=coord,
-                sign_u=disp_result.sign_u,
-                sign_v=disp_result.sign_v,
-                aspect_uv=disp_result.aspect_uv,
-                device=device,
-                target_rgb_u8=target_rgb,
+        for u in range(GRID_SIZE - 1):
+            ious.append(
+                compute_shifted_iou(col_binaries[u], col_binaries[u + 1], expected_dy, 0.0)
             )
+        consistency = float(np.mean(ious)) if ious else 1.0
 
-        if mask_mode in ("binary", "both"):
-            writer.write_mask(scene_name, coord, "binary", binary_uv)
-        if mask_mode in ("soft", "both"):
-            writer.write_mask(scene_name, coord, "soft", soft_to_uint8(soft_uv))
+        elapsed = time.perf_counter() - start_time
+        peak_vram_mb = (
+            float(torch.cuda.max_memory_allocated(device)) / (1024.0 * 1024.0)
+            if device.type == "cuda"
+            else 0.0
+        )
 
-        if coord.u == CENTER_INDEX:
-            row_binaries[coord.v] = binary_uv
-        if coord.v == CENTER_INDEX:
-            col_binaries[coord.u] = binary_uv
-
-    fg_disp = seg_result.center_foreground_disparity
-    expected_dx = float(disp_result.sign_v) * fg_disp
-    expected_dy = float(disp_result.sign_u) * disp_result.aspect_uv * fg_disp
-
-    ious: list[float] = []
-    for v in range(GRID_SIZE - 1):
-        ious.append(compute_shifted_iou(row_binaries[v], row_binaries[v + 1], 0.0, expected_dx))
-    for u in range(GRID_SIZE - 1):
-        ious.append(compute_shifted_iou(col_binaries[u], col_binaries[u + 1], expected_dy, 0.0))
-    consistency = float(np.mean(ious)) if ious else 1.0
-
-    elapsed = time.perf_counter() - start_time
-    peak_vram_mb = (
-        float(torch.cuda.max_memory_allocated(device)) / (1024.0 * 1024.0)
-        if device.type == "cuda"
-        else 0.0
-    )
-
-    result = SceneRunResult(
-        scene_name=scene_name,
-        view_count=meta.view_count,
-        width=meta.width,
-        height=meta.height,
-        mask_mode=mask_mode,
-        effective_profile=profile,
-        device=device.type,
-        disparity_sign_u=disp_result.sign_u,
-        disparity_sign_v=disp_result.sign_v,
-        aspect_uv=disp_result.aspect_uv,
-        foreground_ratio=seg_result.foreground_ratio,
-        cross_view_consistency=consistency,
-        center_foreground_disparity=seg_result.center_foreground_disparity,
-        center_background_disparity=seg_result.center_background_disparity,
-        center_foreground_depth_score=seg_result.center_foreground_depth_score,
-        center_background_depth_score=seg_result.center_background_depth_score,
-        elapsed_seconds=elapsed,
-        peak_vram_mb=peak_vram_mb,
-    )
-    writer.write_meta(scene_name, result)
-    return result
+        result = SceneRunResult(
+            scene_name=scene_name,
+            view_count=meta.view_count,
+            width=meta.width,
+            height=meta.height,
+            mask_mode=mask_mode,
+            requested_profile=resolved_profile.requested_profile,
+            effective_profile=resolved_profile.effective_profile,
+            device=resolved_profile.device_type,
+            model_id=resolved_profile.model_id,
+            precision=resolved_profile.precision,
+            work_max_side=resolved_profile.work_max_side,
+            disparity_chunk_size=resolved_profile.disparity_chunk_size,
+            view_batch_size=resolved_profile.view_batch_size,
+            disparity_sign_u=disp_result.sign_u,
+            disparity_sign_v=disp_result.sign_v,
+            aspect_uv=disp_result.aspect_uv,
+            foreground_ratio=seg_result.foreground_ratio,
+            cross_view_consistency=consistency,
+            center_foreground_disparity=seg_result.center_foreground_disparity,
+            center_background_disparity=seg_result.center_background_disparity,
+            center_foreground_depth_score=seg_result.center_foreground_depth_score,
+            center_background_depth_score=seg_result.center_background_depth_score,
+            elapsed_seconds=elapsed,
+            peak_vram_mb=peak_vram_mb,
+        )
+        writer.write_meta(scene_name, result)
+        return result
+    finally:
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
 
 def run_batch(
@@ -158,6 +197,8 @@ def run_batch(
     depth_estimator: DepthEstimator,
     mask_mode: MaskMode = "both",
     profile: ProfileName = "auto",
+    hardware_profile: HardwareProfile | None = None,
+    physical_vram_gib: float | None = None,
 ) -> list[SceneRunResult]:
     scenes = reader.list_scenes()
     if not scenes:
@@ -174,6 +215,8 @@ def run_batch(
             depth_estimator=depth_estimator,
             mask_mode=mask_mode,
             profile=profile,
+            hardware_profile=hardware_profile,
+            physical_vram_gib=physical_vram_gib,
         )
         for scene_name in scenes
     ]

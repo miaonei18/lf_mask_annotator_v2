@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import shutil
 from pathlib import Path
 
 import numpy as np
@@ -97,10 +98,16 @@ class FileSystemMaskWriter:
     def prepare_scene(self, scene_name: str, mask_mode: MaskMode) -> None:
         scene_out = self.output_root / scene_name
         scene_out.mkdir(parents=True, exist_ok=True)
+        binary_dir = scene_out / "binary"
+        soft_dir = scene_out / "soft"
         if mask_mode in ("binary", "both"):
-            (scene_out / "binary").mkdir(parents=True, exist_ok=True)
+            binary_dir.mkdir(parents=True, exist_ok=True)
+        elif binary_dir.is_dir():
+            shutil.rmtree(binary_dir)
         if mask_mode in ("soft", "both"):
-            (scene_out / "soft").mkdir(parents=True, exist_ok=True)
+            soft_dir.mkdir(parents=True, exist_ok=True)
+        elif soft_dir.is_dir():
+            shutil.rmtree(soft_dir)
 
     def write_mask(
         self,
