@@ -8,7 +8,11 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from adapters.filesystem import FileSystemMaskWriter, FileSystemSceneReader
+from adapters.filesystem import (
+    FileSystemMaskWriter,
+    FileSystemSceneReader,
+    ensure_disjoint_io_dirs,
+)
 from cli.main import main as cli_main
 from core.grid import (
     EXPECTED_VIEW_COUNT,
@@ -207,12 +211,62 @@ def test_cli_rejects_output_overlapping_input(
     err_same = capsys.readouterr().err
     assert code_same == 2
     assert "不得与输入目录" in err_same
+    assert "互相包含" in err_same
 
     nested_out = input_root / "nested_out"
     code_nested = cli_main(["manifest", "--input", str(input_root), "--output", str(nested_out)])
     err_nested = capsys.readouterr().err
     assert code_nested == 2
     assert "不得与输入目录" in err_nested
+    assert "互相包含" in err_nested
+
+
+def test_cli_rejects_output_ancestor_of_input_all_subcommands(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    input_root = tmp_path / "input"
+    _write_uniform_scene(input_root / "input", width=20, height=20)
+    center_mask = tmp_path / "center_mask.png"
+    Image.fromarray(np.full((20, 20), 255, dtype=np.uint8), mode="L").save(
+        center_mask, format="PNG"
+    )
+
+    before_hashes = _hash_directory(input_root)
+    commands: tuple[list[str], ...] = (
+        ["run", "--input", str(input_root), "--output", str(tmp_path), "--mask-mode", "binary"],
+        ["preview", "--input", str(input_root), "--output", str(tmp_path)],
+        ["manifest", "--input", str(input_root), "--output", str(tmp_path)],
+        [
+            "refine",
+            "--scene",
+            "input",
+            "--center-mask",
+            str(center_mask),
+            "--input",
+            str(input_root),
+            "--output",
+            str(tmp_path),
+            "--mask-mode",
+            "binary",
+        ],
+    )
+
+    for argv in commands:
+        code = cli_main(argv)
+        err = capsys.readouterr().err
+        assert code == 2
+        assert "不得与输入目录" in err
+        assert "互相包含" in err
+        assert _hash_directory(input_root) == before_hashes
+        assert not (input_root / "binary").exists()
+        assert not (input_root / "soft").exists()
+        assert not (input_root / "preview").exists()
+        assert not (tmp_path / "manifest.csv").exists()
+
+    deep_input = tmp_path / "level1" / "level2" / "input"
+    with pytest.raises(InputValidationError, match="互相包含"):
+        ensure_disjoint_io_dirs(deep_input, tmp_path)
 
 
 def test_public_dataset_adapter_rejects_unknown_scene(tmp_path: Path) -> None:

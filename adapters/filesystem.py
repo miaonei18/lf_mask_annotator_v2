@@ -24,9 +24,13 @@ from core.types import MaskKind, MaskMode, SceneMetadata, SceneRunResult, UInt8I
 def ensure_disjoint_io_dirs(input_root: Path, output_root: Path) -> None:
     resolved_in = input_root.resolve()
     resolved_out = output_root.resolve()
-    if resolved_in == resolved_out or resolved_in in resolved_out.parents:
+    if (
+        resolved_in == resolved_out
+        or resolved_in in resolved_out.parents
+        or resolved_out in resolved_in.parents
+    ):
         raise InputValidationError(
-            f"输出目录 {output_root} 不得与输入目录 {input_root} 相同或嵌套在其内部，"
+            f"输出目录 {output_root} 不得与输入目录 {input_root} 相同或互相包含，"
             "以防改动原始输入数据。请指定独立的输出目录（如 output）。"
         )
 
