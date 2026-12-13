@@ -194,3 +194,29 @@ def test_cli_rejects_missing_view_and_unsupported_profile(
     assert "8g" in err_profile
     assert "12g" in err_profile
     assert "48g" in err_profile
+
+
+def test_cli_rejects_output_overlapping_input(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    input_root = tmp_path / "input"
+    _write_uniform_scene(input_root / "scene_a", width=20, height=20)
+
+    code_same = cli_main(["run", "--input", str(input_root), "--output", str(input_root)])
+    err_same = capsys.readouterr().err
+    assert code_same == 2
+    assert "不得与输入目录" in err_same
+
+    nested_out = input_root / "nested_out"
+    code_nested = cli_main(["manifest", "--input", str(input_root), "--output", str(nested_out)])
+    err_nested = capsys.readouterr().err
+    assert code_nested == 2
+    assert "不得与输入目录" in err_nested
+
+
+def test_public_dataset_adapter_rejects_unknown_scene(tmp_path: Path) -> None:
+    from adapters.public_dataset import download_stanford_scene
+
+    with pytest.raises(InputValidationError, match="未知的公开光场样本名"):
+        download_stanford_scene("nonexistent_scene", input_root=tmp_path)

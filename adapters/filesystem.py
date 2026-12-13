@@ -21,6 +21,16 @@ from core.manifest import MaskKindAudit, SceneManifestObservation, SceneMetaAudi
 from core.types import MaskKind, MaskMode, SceneMetadata, SceneRunResult, UInt8Image
 
 
+def ensure_disjoint_io_dirs(input_root: Path, output_root: Path) -> None:
+    resolved_in = input_root.resolve()
+    resolved_out = output_root.resolve()
+    if resolved_in == resolved_out or resolved_in in resolved_out.parents:
+        raise InputValidationError(
+            f"输出目录 {output_root} 不得与输入目录 {input_root} 相同或嵌套在其内部，"
+            "以防改动原始输入数据。请指定独立的输出目录（如 output）。"
+        )
+
+
 class FileSystemSceneReader:
     def __init__(self, input_root: Path) -> None:
         self.input_root = input_root

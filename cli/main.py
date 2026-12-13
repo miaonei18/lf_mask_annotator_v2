@@ -13,6 +13,7 @@ from adapters.filesystem import (
     FileSystemMaskWriter,
     FileSystemPreviewWriter,
     FileSystemSceneReader,
+    ensure_disjoint_io_dirs,
 )
 from core.grid import InputValidationError
 from core.pipeline import (
@@ -140,6 +141,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        ensure_disjoint_io_dirs(args.input, args.output)
         if args.command == "run":
             from adapters.depth_model import DepthAnythingV2Adapter
             from adapters.hardware import detect_hardware_profile

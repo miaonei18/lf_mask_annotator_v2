@@ -70,21 +70,6 @@ class GuidedFilterColorContext:
         )
 
 
-def guided_filter_gray(
-    guide: torch.Tensor,
-    src: torch.Tensor,
-    radius: int = 4,
-    eps: float = 1e-3,
-) -> torch.Tensor:
-    mean_i = _box_mean(guide, radius)
-    mean_p = _box_mean(src, radius)
-    cov_ip = _box_mean(guide * src, radius) - mean_i * mean_p
-    var_i = _box_mean(guide * guide, radius) - mean_i * mean_i
-    coeff_a = cov_ip / (var_i + eps)
-    coeff_b = mean_p - coeff_a * mean_i
-    return _box_mean(coeff_a, radius) * guide + _box_mean(coeff_b, radius)
-
-
 def guided_filter_color(
     guide_rgb: torch.Tensor,
     src: torch.Tensor,

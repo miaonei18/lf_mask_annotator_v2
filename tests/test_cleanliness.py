@@ -100,3 +100,92 @@ def test_no_empty_pass_stubs_in_source_code() -> None:
                     )
 
     assert not violations, "\n".join(violations)
+
+
+def test_no_sleep_in_tests() -> None:
+    violations: list[str] = []
+    tests_dir = PROJECT_ROOT / "tests"
+
+    for py_file in sorted(tests_dir.rglob("*.py")):
+        rel_path = py_file.relative_to(PROJECT_ROOT).as_posix()
+        source = py_file.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=rel_path)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            is_sleep = (isinstance(func, ast.Name) and func.id == "sleep") or (
+                isinstance(func, ast.Attribute) and func.attr == "sleep"
+            )
+            if is_sleep:
+                violations.append(
+                    f"测试纪律违规：{rel_path} 第 {node.lineno} 行禁止使用 sleep 规避偶发失败。"
+                    "改法：定位并修复根因，改用确定性断言。"
+                )
+
+    assert not violations, "\n".join(violations)
+
+
+def _is_binary_open_call(node: ast.Call) -> bool:
+    mode_node: ast.expr | None = None
+    if isinstance(node.func, ast.Name) and len(node.args) >= 2:
+        mode_node = node.args[1]
+    elif isinstance(node.func, ast.Attribute) and len(node.args) >= 1:
+        mode_node = node.args[0]
+    for kw in node.keywords:
+        if kw.arg == "mode":
+            mode_node = kw.value
+            break
+    if isinstance(mode_node, ast.Constant) and isinstance(mode_node.value, str):
+        return "b" in mode_node.value
+    return False
+
+
+def test_explicit_utf8_encoding_for_text_io() -> None:
+    violations: list[str] = []
+    check_dirs = (*SOURCE_DIRS, "scripts")
+
+    for dirname in check_dirs:
+        target_dir = PROJECT_ROOT / dirname
+        if not target_dir.exists():
+            continue
+        for py_file in sorted(target_dir.rglob("*.py")):
+            rel_path = py_file.relative_to(PROJECT_ROOT).as_posix()
+            source = py_file.read_text(encoding="utf-8")
+            tree = ast.parse(source, filename=rel_path)
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                func = node.func
+                if isinstance(func, ast.Attribute):
+                    if isinstance(func.value, ast.Name) and func.value.id == "Image":
+                        continue
+                    call_name = func.attr
+                elif isinstance(func, ast.Name):
+                    call_name = func.id
+                else:
+                    continue
+
+                if call_name not in ("open", "read_text", "write_text"):
+                    continue
+                if call_name == "open" and _is_binary_open_call(node):
+                    continue
+
+                encoding_ok = False
+                for kw in node.keywords:
+                    if (
+                        kw.arg == "encoding"
+                        and isinstance(kw.value, ast.Constant)
+                        and isinstance(kw.value.value, str)
+                        and kw.value.value.lower() == "utf-8"
+                    ):
+                        encoding_ok = True
+                        break
+                if not encoding_ok:
+                    violations.append(
+                        f"编码规范违规：{rel_path} 第 {node.lineno} 行调用 {call_name} "
+                        '未显式指定 encoding="utf-8"。'
+                        '改法：在文本读写调用中显式传入 encoding="utf-8"。'
+                    )
+
+    assert not violations, "\n".join(violations)
