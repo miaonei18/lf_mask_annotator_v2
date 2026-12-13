@@ -7,13 +7,20 @@ from pathlib import Path
 from typing import cast
 
 from adapters.filesystem import (
+    FileSystemManifestInspector,
+    FileSystemManifestWriter,
     FileSystemMaskReader,
     FileSystemMaskWriter,
     FileSystemPreviewWriter,
     FileSystemSceneReader,
 )
 from core.grid import InputValidationError
-from core.pipeline import generate_batch_previews, run_batch, select_device
+from core.pipeline import (
+    export_batch_manifest,
+    generate_batch_previews,
+    run_batch,
+    select_device,
+)
 from core.types import MaskMode, ProfileName
 
 
@@ -64,6 +71,23 @@ def _build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=Path("output"),
         help="输出根目录，读取已有掩码并写入 <场景>/preview/",
+    )
+
+    manifest_parser = subparsers.add_parser(
+        "manifest",
+        help="汇总批处理结果并导出 output/manifest.csv 清单（F3）",
+    )
+    manifest_parser.add_argument(
+        "--input",
+        type=Path,
+        default=Path("input"),
+        help="输入根目录，包含原始 15×15 场景子目录",
+    )
+    manifest_parser.add_argument(
+        "--output",
+        type=Path,
+        default=Path("output"),
+        help="输出根目录，核验各场景掩码与 meta.json 并写入 manifest.csv",
     )
     return parser
 
@@ -126,6 +150,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f"耗时={preview.elapsed_seconds:.2f}s",
                     flush=True,
                 )
+            return 0
+        if args.command == "manifest":
+            inspector = FileSystemManifestInspector(args.input, args.output)
+            manifest_writer = FileSystemManifestWriter(args.output)
+            summary, manifest_path = export_batch_manifest(
+                inspector=inspector,
+                manifest_writer=manifest_writer,
+            )
+            print(
+                f"[清单完成] 总场景数={summary.total_scenes} "
+                f"正常={summary.normal_scenes} "
+                f"异常={summary.anomalous_scenes} "
+                f"清单路径={manifest_path}",
+                flush=True,
+            )
             return 0
     except InputValidationError as exc:
         print(f"[错误] {exc}", file=sys.stderr, flush=True)

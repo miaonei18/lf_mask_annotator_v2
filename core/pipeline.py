@@ -7,12 +7,15 @@ import torch
 
 from core.disparity import estimate_light_field_disparity, sample_angular_coords
 from core.grid import CENTER_INDEX, GRID_SIZE, InputValidationError, ViewCoord, expected_view_coords
+from core.manifest import ManifestSummary, build_manifest_rows, format_manifest_csv
 from core.preview import build_multiview_preview, preview_sample_coords, render_mask_overlay
 from core.propagation import compute_shifted_iou, propagate_mask_to_view, soft_to_uint8
 from core.segmentation import segment_center_occlusion
 from core.types import (
     DepthEstimator,
     LightFieldSceneReader,
+    ManifestInspector,
+    ManifestWriter,
     MaskMode,
     MaskReader,
     MaskWriter,
@@ -286,3 +289,21 @@ def generate_batch_previews(
         )
         for scene_name in input_scenes
     ]
+
+
+def export_batch_manifest(
+    inspector: ManifestInspector,
+    manifest_writer: ManifestWriter,
+) -> tuple[ManifestSummary, str]:
+    input_scenes = inspector.list_input_scenes()
+    if not input_scenes:
+        raise InputValidationError(
+            "输入目录下未找到任何光场场景子目录。请将 15×15 PNG 阵列放入 input/<场景名>/ 后重试。"
+        )
+    observations = [
+        inspector.inspect_scene_for_manifest(scene_name) for scene_name in sorted(input_scenes)
+    ]
+    rows = build_manifest_rows(observations)
+    csv_text = format_manifest_csv(rows)
+    output_path = manifest_writer.write_manifest_csv(csv_text)
+    return ManifestSummary(rows=rows), output_path

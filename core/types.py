@@ -7,6 +7,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from core.grid import ViewCoord
+from core.manifest import SceneManifestObservation
 
 MaskKind = Literal["binary", "soft"]
 MaskMode = Literal["binary", "soft", "both"]
@@ -141,3 +142,13 @@ class PreviewWriter(Protocol):
         filename: str,
         image_rgb: UInt8Image,
     ) -> None: ...
+
+
+class ManifestInspector(Protocol):
+    def list_input_scenes(self) -> list[str]: ...
+
+    def inspect_scene_for_manifest(self, scene_name: str) -> SceneManifestObservation: ...
+
+
+class ManifestWriter(Protocol):
+    def write_manifest_csv(self, csv_text: str) -> str: ...
