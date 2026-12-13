@@ -145,6 +145,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "run":
             from adapters.depth_model import DepthAnythingV2Adapter
             from adapters.hardware import detect_hardware_profile
+            from adapters.sam2_model import Sam2SegmenterAdapter
 
             requested_profile = cast(ProfileName, args.profile)
             hw_profile, capabilities = detect_hardware_profile(requested_profile)
@@ -153,6 +154,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             reader = FileSystemSceneReader(args.input)
             writer = FileSystemMaskWriter(args.output)
             depth_estimator = DepthAnythingV2Adapter.from_profile(hw_profile)
+            sam2_segmenter = Sam2SegmenterAdapter.from_profile(hw_profile)
 
             results = run_batch(
                 reader=reader,
@@ -162,6 +164,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 profile=requested_profile,
                 hardware_profile=hw_profile,
                 physical_vram_gib=capabilities.total_vram_gib,
+                sam2_segmenter=sam2_segmenter,
             )
             for item in results:
                 model_short = item.model_id.rsplit("/", 1)[-1]

@@ -22,6 +22,11 @@ MODEL_ID_12G = "depth-anything/Depth-Anything-V2-Base-hf"
 MODEL_ID_48G = "depth-anything/Depth-Anything-V2-Large-hf"
 MODEL_ID_CPU = "depth-anything/Depth-Anything-V2-Small-hf"
 
+SAM2_MODEL_ID_8G = "facebook/sam2.1-hiera-tiny"
+SAM2_MODEL_ID_12G = "facebook/sam2.1-hiera-small"
+SAM2_MODEL_ID_48G = "facebook/sam2.1-hiera-base-plus"
+SAM2_MODEL_ID_CPU = "facebook/sam2.1-hiera-tiny"
+
 
 @dataclass(frozen=True, slots=True)
 class HardwareCapabilities:
@@ -34,6 +39,7 @@ class HardwareCapabilities:
 class _ProfileSpec:
     device_type: DeviceType
     model_id: str
+    sam2_model_id: str
     precision: PrecisionMode
     work_max_side: int
     disparity_chunk_size: int
@@ -44,6 +50,7 @@ _PROFILE_SPECS: dict[EffectiveProfileName, _ProfileSpec] = {
     "8g": _ProfileSpec(
         device_type="cuda",
         model_id=MODEL_ID_8G,
+        sam2_model_id=SAM2_MODEL_ID_8G,
         precision="fp16",
         work_max_side=512,
         disparity_chunk_size=8,
@@ -52,6 +59,7 @@ _PROFILE_SPECS: dict[EffectiveProfileName, _ProfileSpec] = {
     "12g": _ProfileSpec(
         device_type="cuda",
         model_id=MODEL_ID_12G,
+        sam2_model_id=SAM2_MODEL_ID_12G,
         precision="fp16",
         work_max_side=640,
         disparity_chunk_size=16,
@@ -60,6 +68,7 @@ _PROFILE_SPECS: dict[EffectiveProfileName, _ProfileSpec] = {
     "48g": _ProfileSpec(
         device_type="cuda",
         model_id=MODEL_ID_48G,
+        sam2_model_id=SAM2_MODEL_ID_48G,
         precision="fp32",
         work_max_side=768,
         disparity_chunk_size=32,
@@ -68,6 +77,7 @@ _PROFILE_SPECS: dict[EffectiveProfileName, _ProfileSpec] = {
     "cpu": _ProfileSpec(
         device_type="cpu",
         model_id=MODEL_ID_CPU,
+        sam2_model_id=SAM2_MODEL_ID_CPU,
         precision="fp32",
         work_max_side=512,
         disparity_chunk_size=8,
@@ -86,6 +96,7 @@ class HardwareProfile:
     work_max_side: int
     disparity_chunk_size: int
     view_batch_size: int
+    sam2_model_id: str = SAM2_MODEL_ID_8G
 
 
 def validate_profile_name(requested_profile: str) -> ProfileName:
@@ -129,6 +140,7 @@ def resolve_hardware_profile(
         effective_profile=effective,
         device_type=spec.device_type,
         model_id=spec.model_id,
+        sam2_model_id=spec.sam2_model_id,
         precision=spec.precision,
         work_max_side=spec.work_max_side,
         disparity_chunk_size=spec.disparity_chunk_size,

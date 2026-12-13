@@ -4,11 +4,13 @@ version = "0.1.0"
 description = "Light-field sub-aperture occlusion mask annotation toolkit"
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "h5py>=3.16.0",
     "numpy>=2.0.0",
     "pillow>=11.0.0",
     "safetensors>=0.4.5",
     "scipy>=1.14.0",
     "torch>=2.6.0",
+    "torchvision>=0.21.0",
     "transformers>=4.46.0",
 ]
 
@@ -29,6 +31,9 @@ explicit = true
 torch = [
     { index = "pytorch-cu126", marker = "sys_platform == 'win32' or sys_platform == 'linux'" },
 ]
+torchvision = [
+    { index = "pytorch-cu126", marker = "sys_platform == 'win32' or sys_platform == 'linux'" },
+]
 
 [tool.ruff]
 target-version = "py312"
@@ -44,7 +49,7 @@ explicit_package_bases = true
 warn_unused_configs = true
 
 [[tool.mypy.overrides]]
-module = ["scipy.*", "transformers.*"]
+module = ["h5py.*", "scipy.*", "transformers.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

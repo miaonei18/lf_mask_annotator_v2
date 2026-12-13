@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Protocol
@@ -91,6 +92,24 @@ class SceneRunResult:
 
 class DepthEstimator(Protocol):
     def predict_closeness(self, image_rgb: UInt8Image) -> Float32Array: ...
+
+
+class MaskPromptSegmenter(Protocol):
+    def predict_mask_probability(
+        self,
+        image_rgb: UInt8Image,
+        point_coords: Sequence[tuple[float, float]],
+        point_labels: Sequence[int],
+        box_xyxy: tuple[float, float, float, float] | None = None,
+    ) -> Float32Array: ...
+
+    def predict_mask_candidates(
+        self,
+        image_rgb: UInt8Image,
+        point_coords: Sequence[tuple[float, float]],
+        point_labels: Sequence[int],
+        box_xyxy: tuple[float, float, float, float] | None = None,
+    ) -> list[tuple[Float32Array, float]]: ...
 
 
 class LightFieldSceneReader(Protocol):
