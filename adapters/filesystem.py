@@ -42,9 +42,27 @@ class FileSystemSceneReader:
         return sorted(p.name for p in self.input_root.iterdir() if p.is_dir())
 
     def inspect_scene(self, scene_name: str) -> SceneMetadata:
+        if (
+            not scene_name.strip()
+            or scene_name in (".", "..")
+            or "/" in scene_name
+            or "\\" in scene_name
+            or Path(scene_name).name != scene_name
+        ):
+            raise InputValidationError(
+                f"非法场景名：「{scene_name}」。请指定输入目录下的单个场景文件夹名。"
+            )
+        if not self.input_root.exists() or not self.input_root.is_dir():
+            raise InputValidationError(
+                f"输入目录不存在或不是文件夹：{self.input_root}。"
+                "请先创建输入目录并放入 15×15 光场场景文件夹。"
+            )
         scene_dir = self.input_root / scene_name
         if not scene_dir.exists() or not scene_dir.is_dir():
-            raise InputValidationError(f"找不到场景目录：{scene_dir}。")
+            raise InputValidationError(
+                f"输入目录中找不到指定场景「{scene_name}」：{scene_dir}。"
+                "请检查 --scene 名称是否与 input/ 下的场景文件夹名一致。"
+            )
 
         entries = list(scene_dir.iterdir())
         subdirs = sorted(p.name for p in entries if p.is_dir())
@@ -96,6 +114,8 @@ class FileSystemMaskWriter:
         self.output_root = output_root
 
     def prepare_scene(self, scene_name: str, mask_mode: MaskMode) -> None:
+        if self.output_root.exists() and not self.output_root.is_dir():
+            raise InputValidationError(f"输出路径不是文件夹：{self.output_root}。")
         scene_out = self.output_root / scene_name
         scene_out.mkdir(parents=True, exist_ok=True)
         binary_dir = scene_out / "binary"
@@ -209,6 +229,57 @@ class FileSystemMaskReader:
                 f"场景「{scene_name}」掩码文件损坏或无法读取：{mask_kind}/{coord.filename}。"
             ) from exc
 
+    def read_center_mask_file(
+        self,
+        mask_path: Path,
+        expected_width: int,
+        expected_height: int,
+    ) -> UInt8Image:
+        if not mask_path.exists():
+            raise InputValidationError(
+                f"找不到中心掩码文件：{mask_path}。请检查 --center-mask 路径是否正确。"
+            )
+        if not mask_path.is_file():
+            raise InputValidationError(
+                f"中心掩码路径不是文件：{mask_path}。请指定有效的 07_07.png 掩码文件。"
+            )
+        try:
+            with Image.open(mask_path) as img:
+                img.load()
+                if img.size != (expected_width, expected_height):
+                    raise InputValidationError(
+                        f"中心掩码分辨率为 {img.size[0]}×{img.size[1]}，"
+                        f"与场景中心视角 07_07.png 分辨率 "
+                        f"{expected_width}×{expected_height} 不一致。"
+                    )
+                if img.mode == "L":
+                    arr = np.asarray(img, dtype=np.uint8)
+                elif img.mode == "1":
+                    arr = np.asarray(img.convert("L"), dtype=np.uint8)
+                elif img.mode == "LA":
+                    arr = np.asarray(img.getchannel("L"), dtype=np.uint8)
+                elif img.mode in ("RGB", "RGBA", "P"):
+                    rgb_img = img if img.mode == "RGB" else img.convert("RGB")
+                    rgb_arr = np.asarray(rgb_img, dtype=np.uint8)
+                    if np.array_equal(rgb_arr[:, :, 0], rgb_arr[:, :, 1]) and np.array_equal(
+                        rgb_arr[:, :, 1], rgb_arr[:, :, 2]
+                    ):
+                        arr = rgb_arr[:, :, 0]
+                    else:
+                        arr = np.asarray(rgb_img.convert("L"), dtype=np.uint8)
+                else:
+                    raise InputValidationError(
+                        f"中心掩码色彩模式或位深不支持（当前为 {img.mode}）：{mask_path}。"
+                        "请提供 8 位（0~255）单通道灰度（L）或灰阶 RGB/RGBA PNG 掩码。"
+                    )
+                return np.ascontiguousarray(arr, dtype=np.uint8)
+        except InputValidationError:
+            raise
+        except (OSError, UnidentifiedImageError, ValueError) as exc:
+            raise InputValidationError(
+                f"中心掩码文件损坏或不是有效图像：{mask_path}。"
+            ) from exc
+
 
 class FileSystemPreviewWriter:
     def __init__(self, output_root: Path) -> None:
@@ -216,6 +287,8 @@ class FileSystemPreviewWriter:
 
     def prepare_preview(self, scene_name: str) -> None:
         preview_dir = self.output_root / scene_name / "preview"
+        if preview_dir.is_dir():
+            shutil.rmtree(preview_dir)
         preview_dir.mkdir(parents=True, exist_ok=True)
 
     def write_preview(

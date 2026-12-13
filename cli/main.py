@@ -18,6 +18,7 @@ from core.grid import InputValidationError
 from core.pipeline import (
     export_batch_manifest,
     generate_batch_previews,
+    refine_scene,
     run_batch,
 )
 from core.profiles import VALID_REQUESTED_PROFILES
@@ -89,6 +90,47 @@ def _build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=Path("output"),
         help="输出根目录，核验各场景掩码与 meta.json 并写入 manifest.csv",
+    )
+
+    refine_parser = subparsers.add_parser(
+        "refine",
+        help="基于人工修正中心视角掩码重传播单场景并更新预览图（F5）",
+    )
+    refine_parser.add_argument(
+        "--scene",
+        type=str,
+        required=True,
+        help="待微调场景名，需与 input/<场景名>/ 目录名一致",
+    )
+    refine_parser.add_argument(
+        "--center-mask",
+        type=Path,
+        required=True,
+        help="人工修正后的中心视角 07_07.png 掩码文件路径",
+    )
+    refine_parser.add_argument(
+        "--input",
+        type=Path,
+        default=Path("input"),
+        help="输入根目录，包含原始 15×15 场景子目录",
+    )
+    refine_parser.add_argument(
+        "--output",
+        type=Path,
+        default=Path("output"),
+        help="输出根目录，仅更新目标场景掩码、meta.json 与预览图",
+    )
+    refine_parser.add_argument(
+        "--mask-mode",
+        choices=("binary", "soft", "both"),
+        default="both",
+        help="输出掩码类型：binary、soft 或 both",
+    )
+    refine_parser.add_argument(
+        "--profile",
+        choices=VALID_REQUESTED_PROFILES,
+        default="auto",
+        help="显存档位：auto（自动探测）、8g、12g 或 48g",
     )
     return parser
 
@@ -170,6 +212,57 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"正常={summary.normal_scenes} "
                 f"异常={summary.anomalous_scenes} "
                 f"清单路径={manifest_path}",
+                flush=True,
+            )
+            return 0
+        if args.command == "refine":
+            from adapters.depth_model import DepthAnythingV2Adapter
+            from adapters.hardware import detect_hardware_profile
+
+            requested_profile = cast(ProfileName, args.profile)
+            hw_profile, capabilities = detect_hardware_profile(requested_profile)
+            mask_mode = cast(MaskMode, args.mask_mode)
+
+            reader = FileSystemSceneReader(args.input)
+            writer = FileSystemMaskWriter(args.output)
+            mask_reader = FileSystemMaskReader(args.output)
+            preview_writer = FileSystemPreviewWriter(args.output)
+            depth_estimator = DepthAnythingV2Adapter.from_profile(hw_profile)
+
+            refined = refine_scene(
+                scene_name=args.scene,
+                center_mask_path=args.center_mask,
+                reader=reader,
+                writer=writer,
+                mask_reader=mask_reader,
+                preview_writer=preview_writer,
+                depth_estimator=depth_estimator,
+                mask_mode=mask_mode,
+                profile=requested_profile,
+                hardware_profile=hw_profile,
+                physical_vram_gib=capabilities.total_vram_gib,
+            )
+            item = refined.run_result
+            preview = refined.preview_result
+            model_short = item.model_id.rsplit("/", 1)[-1]
+            artifact_summary = "，".join(
+                f"{art.mask_kind}[中心={art.center_filename}"
+                f"({art.center_width}x{art.center_height}), "
+                f"网格={art.grid_filename}({art.grid_width}x{art.grid_height})]"
+                for art in preview.artifacts
+            )
+            print(
+                f"[微调完成] 场景={item.scene_name} 视角={item.view_count} "
+                f"分辨率={item.width}x{item.height} 模式={item.mask_mode} "
+                f"档位={item.effective_profile}(请求={item.requested_profile},"
+                f"{item.device},{item.precision}) "
+                f"模型={model_short} "
+                f"视差方向=({item.disparity_sign_u:+d},{item.disparity_sign_v:+d}) "
+                f"前景占比={item.foreground_ratio:.3f} "
+                f"跨视角一致性={item.cross_view_consistency:.4f} "
+                f"预览={artifact_summary} "
+                f"耗时={item.elapsed_seconds + preview.elapsed_seconds:.2f}s "
+                f"峰值显存={item.peak_vram_mb:.1f}MB",
                 flush=True,
             )
             return 0

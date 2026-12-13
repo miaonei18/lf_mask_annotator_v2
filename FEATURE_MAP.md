@@ -18,7 +18,7 @@
 | F2 | 叠加预览图导出 | `uv run python -m cli.main preview --input input --output output`；读 `input/` 与 `output/`，写 `output/<场景>/preview/` | 当对已生成掩码的 `output/` 运行命令时，应在每个 `output/<场景>/preview/` 生成中心视角叠加图及多视角拼接预览图，肉眼可直接核对遮挡边缘与视角连续性 | PASS_PUBLIC |
 | F3 | 批处理清单导出 | `uv run python -m cli.main manifest --input input --output output`；读 `input/` 与 `output/`，写 `output/manifest.csv` | 当对已处理目录运行命令时，应在 `output/manifest.csv` 逐场景列出场景名、视角数、分辨率、掩码模式、生效显存档位、遮挡占比与异常提示，不遗漏任何输入场景 | PASS_PUBLIC |
 | F4 | 三端显存档位切换 | `uv run python -m cli.main run --input input --output output --mask-mode binary --profile 8g`（支持 `auto`/`8g`/`12g`/`48g`）；读 `input/`，写 `output/` | 当指定 `8g`/`12g`/`48g` 或 `auto` 运行真实样本时，应自动检测显存或按档位控制批大小与精度且稳定跑完不显存溢出，并在清单中记录实际生效档位 | PASS_PUBLIC |
-| F5 | 中心视角微调重传播 | `uv run python -m cli.main refine --scene <场景名> --center-mask <07_07掩码> --input input --output output --mask-mode both`；更新 `output/<场景名>/` | 当对单个难例场景提供人工修正的 `07_07.png` 掩码并运行命令时，应按视角坐标自动重传播并更新该场景全部 225 张掩码与预览图，且不改动其他场景及 `input/` 原图 | TODO |
+| F5 | 中心视角微调重传播 | `uv run python -m cli.main refine --scene <场景名> --center-mask <07_07掩码> --input input --output output --mask-mode both`；更新 `output/<场景名>/` | 当对单个难例场景提供人工修正的 `07_07.png` 掩码并运行命令时，应按视角坐标自动重传播并更新该场景全部 225 张掩码与预览图，且不改动其他场景及 `input/` 原图 | PASS_PUBLIC |
 
 ## 外部条件表
 - Python/uv 与静态检查工具（ruff/mypy/pytest）：已就位

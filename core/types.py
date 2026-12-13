@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal, Protocol
 
 import numpy as np
@@ -54,6 +55,7 @@ class SceneRunResult:
     center_background_depth_score: float
     elapsed_seconds: float
     peak_vram_mb: float
+    refined: bool = False
 
     def to_meta_dict(self) -> dict[str, object]:
         return {
@@ -83,6 +85,7 @@ class SceneRunResult:
             "center_background_depth_score": round(self.center_background_depth_score, 6),
             "elapsed_seconds": round(self.elapsed_seconds, 3),
             "peak_vram_mb": round(self.peak_vram_mb, 2),
+            "refined": self.refined,
         }
 
 
@@ -133,6 +136,12 @@ class ScenePreviewResult:
     elapsed_seconds: float
 
 
+@dataclass(frozen=True, slots=True)
+class SceneRefineResult:
+    run_result: SceneRunResult
+    preview_result: ScenePreviewResult
+
+
 class MaskReader(Protocol):
     def list_output_scenes(self) -> list[str]: ...
 
@@ -143,6 +152,13 @@ class MaskReader(Protocol):
         scene_name: str,
         coord: ViewCoord,
         mask_kind: MaskKind,
+        expected_width: int,
+        expected_height: int,
+    ) -> UInt8Image: ...
+
+    def read_center_mask_file(
+        self,
+        mask_path: Path,
         expected_width: int,
         expected_height: int,
     ) -> UInt8Image: ...
