@@ -59,7 +59,7 @@ lf_mask_annotator-v2/
 | `core/profiles.py` | 核心层 | 定义三端显存档位规格、模型选型与安全批大小计算 |
 | `core/guided_filter.py` | 核心层 | 实现彩色引导滤波（边缘保边平滑） |
 | `core/disparity.py` | 核心层 | 实现视差符号判定、两级粗到精 4D 平面扫描、低纹理暗杆保边视差扩散、底部支撑面抑制与分块全分辨率轴向重聚焦优势计算 |
-| `core/segmentation.py` | 核心层 | 实现局部对比度前景/背景区域提取、距离变换脊线提示采样、大跨度多孔 2×2 重叠分块 SAM2 推理、4D+色差窄缝扣孔、前景视差扩展与人工微调重建 |
+| `core/segmentation.py` | 核心层 | 实现局部对比度前景/背景区域提取、围合背景逐块负点采样、细长骨架同色端点外延补点、统一单链路 SAM2 主预测与局部裁剪大块召回、区域级窄缝与低深度背景整块扣孔、极小碎块/针孔清理及前景视差扩展 |
 | `core/propagation.py` | 核心层 | 实现基于 Z-buffer 优先级的 225 视角批量前向传播与跨视角位移一致性计算 |
 | `core/preview.py` | 核心层 | 实现中心视角半透明叠加图与 5×5 多视角拼接预览图渲染 |
 | `core/manifest.py` | 核心层 | 汇总各场景元数据与异常检测结果并格式化 `manifest.csv` |
@@ -73,8 +73,8 @@ lf_mask_annotator-v2/
 | `tests/test_preview.py` | 测试层 | 测试中心叠加图与多视角拼接图尺寸及内容正确性 |
 | `tests/test_manifest.py` | 测试层 | 测试 `manifest.csv` 列结构、场景覆盖与异常识别 |
 | `tests/test_refine.py` | 测试层 | 测试中心掩码人工微调重传播、场景隔离与 Z-buffer 防吞没 |
-| `tests/test_sam2_and_physics.py` | 测试层 | 测试斜坡抑制、4D 扣孔、前景视差补齐、SAM2 适配与新旧真实样本对比 |
-| `tests/test_complex_occluder_bugfixes.py` | 测试层 | 测试小视差量化、3px 窄缝扣孔保护厚杆、局部对比度召回、8G 大图分块内存控制与 EPFL 复杂遮挡真样本 |
+| `tests/test_sam2_and_physics.py` | 测试层 | 测试斜坡抑制、区域级 4D 扣孔与防单像素噪点注入不变量、前景视差补齐、SAM2 适配与新旧真实样本对比 |
+| `tests/test_complex_occluder_bugfixes.py` | 测试层 | 测试小视差量化、3px 窄缝扣孔保护厚杆、围合背景墙窗扣孔与负点提示、实体无碎块针孔、细线端点外延召回、8G 大图分块内存控制与 EPFL 复杂遮挡真样本 |
 
 ## 主链路与模块输入输出黑盒拆解
 
