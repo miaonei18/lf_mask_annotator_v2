@@ -37,8 +37,7 @@ def _robust_normalize(arr: Float32Array) -> Float32Array:
     span = high - low
     if span <= 1e-6:
         return np.zeros_like(arr, dtype=np.float32)
-    norm = np.asarray(np.clip((arr - low) / span, 0.0, 1.0), dtype=np.float32)
-    return norm
+    return np.asarray(np.clip((arr - low) / span, 0.0, 1.0), dtype=np.float32)
 
 
 def _otsu_threshold(values: Float32Array, num_bins: int = 256) -> tuple[float, float, float]:
@@ -276,7 +275,6 @@ def _compute_fg_bg_regions(
         local_recall = local_recall_raw
 
     fg_core = otsu_fg | local_recall
-
     support_core = support_plane_suppression >= 0.72
 
     bg_p20 = float(np.percentile(valid_vals, 20.0))
@@ -368,6 +366,200 @@ def _sample_ridge_points_per_component(
     return selected
 
 
+def _sample_enclosed_bg_points(
+    bg_core: np.ndarray,
+    fg_core: np.ndarray,
+    bg_score: Float32Array,
+    max_comp_points: int,
+    min_spacing: float,
+) -> list[tuple[float, float]]:
+    if max_comp_points <= 0 or not bool(np.any(bg_core)):
+        return []
+
+    height, width = int(bg_core.shape[0]), int(bg_core.shape[1])
+    bg_dist = np.asarray(ndimage.distance_transform_edt(bg_core), dtype=np.float32)
+    labeled, num_comp = ndimage.label(bg_core)
+    if num_comp == 0:
+        return []
+
+    counts = np.bincount(labeled.ravel())
+    min_bg_area = max(32, int(0.0008 * height * width))
+    border_ids = set(
+        np.unique(
+            np.concatenate([labeled[0, :], labeled[-1, :], labeled[:, 0], labeled[:, -1]])
+        ).tolist()
+    )
+    fg_dil = ndimage.binary_dilation(fg_core, iterations=2)
+
+    candidates: list[tuple[int, float, tuple[float, float]]] = []
+    for cid in range(1, num_comp + 1):
+        area = int(counts[cid])
+        if area < min_bg_area:
+            continue
+        comp_m = labeled == cid
+        is_enclosed = 1 if cid not in border_ids else 0
+        touches_fg = bool(np.any(comp_m & fg_dil))
+        if not is_enclosed and not touches_fg:
+            continue
+        ys, xs = np.nonzero(comp_m)
+        local_score = bg_dist[ys, xs] * (0.5 + np.clip(bg_score[ys, xs], 0.0, 2.0))
+        best_i = int(np.argmax(local_score))
+        pt = (float(xs[best_i]), float(ys[best_i]))
+        candidates.append((is_enclosed, float(area), pt))
+
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    selected: list[tuple[float, float]] = []
+    min_sp_sq = float((0.40 * min_spacing) ** 2)
+    for _, _, pt in candidates:
+        if len(selected) >= max_comp_points:
+            break
+        if all((pt[0] - sx) ** 2 + (pt[1] - sy) ** 2 >= min_sp_sq for sx, sy in selected):
+            selected.append(pt)
+    return selected
+
+
+def _extend_thin_wire_skeletons(
+    fg_core: np.ndarray,
+    center_rgb_u8: UInt8Image,
+    near_cost_advantage: Float32Array,
+    bg_refocus_residual: Float32Array,
+    support_plane_suppression: Float32Array,
+) -> tuple[np.ndarray, list[tuple[float, float]]]:
+    height, width = int(fg_core.shape[0]), int(fg_core.shape[1])
+    extended_mask = np.zeros((height, width), dtype=np.bool_)
+    extra_points: list[tuple[float, float]] = []
+    if not bool(np.any(fg_core)):
+        return extended_mask, extra_points
+
+    rgb_f = center_rgb_u8.astype(np.float32) / 255.0
+    dist = np.asarray(ndimage.distance_transform_edt(fg_core), dtype=np.float32)
+    labeled, num_comp = ndimage.label(fg_core)
+    if num_comp == 0:
+        return extended_mask, extra_points
+
+    counts = np.bincount(labeled.ravel())
+    max_trace_len = max(32, int(0.45 * max(height, width)))
+    step_px = 2.0
+    prompt_interval = max(14.0, 0.04 * float(min(height, width)))
+
+    for cid in range(1, num_comp + 1):
+        area = int(counts[cid])
+        if area < 16 or area > int(0.08 * height * width):
+            continue
+        comp_m = labeled == cid
+        comp_d = dist[comp_m]
+        max_d = float(comp_d.max())
+        med_d = float(np.median(comp_d))
+        if max_d > 8.5 or med_d > 4.5:
+            continue
+
+        ys, xs = np.nonzero(comp_m)
+        y_span = float(ys.max() - ys.min() + 1)
+        x_span = float(xs.max() - xs.min() + 1)
+        diag = float(np.hypot(x_span, y_span))
+        if diag < 14.0 or (
+            float(area) / max(y_span * x_span, 1.0) > 0.65
+            and max(x_span, y_span) < 2.5 * min(x_span, y_span)
+        ):
+            continue
+
+        cy = float(ys.mean())
+        cx = float(xs.mean())
+        idx1 = int(np.argmax((xs - cx) ** 2 + (ys - cy) ** 2))
+        p1 = (float(xs[idx1]), float(ys[idx1]))
+        idx2 = int(np.argmax((xs - p1[0]) ** 2 + (ys - p1[1]) ** 2))
+        p2 = (float(xs[idx2]), float(ys[idx2]))
+        half_w = max(1.5, min(3.5, med_d + 0.5))
+        bg_offset = half_w + 4.5
+
+        for ep in (p1, p2):
+            local_r = max(10.0, min(24.0, 0.35 * diag))
+            near_ep = ((xs - ep[0]) ** 2 + (ys - ep[1]) ** 2) <= (local_r * local_r)
+            if int(near_ep.sum()) < 4:
+                continue
+            ly = ys[near_ep]
+            lx = xs[near_ep]
+            vx = ep[0] - float(lx.mean())
+            vy = ep[1] - float(ly.mean())
+            v_norm = float(np.hypot(vx, vy))
+            if v_norm < 1.5:
+                continue
+            dx = vx / v_norm
+            dy = vy / v_norm
+            ref_rgb = np.median(rgb_f[ly, lx], axis=0).astype(np.float32)
+
+            cur_x, cur_y = ep[0], ep[1]
+            traced_dist = 0.0
+            last_pt_dist = 0.0
+            for _ in range(int(max_trace_len / step_px)):
+                nx = cur_x + dx * step_px
+                ny = cur_y + dy * step_px
+                if nx < 1.0 or nx >= float(width - 2) or ny < 1.0 or ny >= float(height - 2):
+                    break
+
+                perp_x, perp_y = -dy, dx
+                best_diff = 1e9
+                best_x, best_y = nx, ny
+                for off in (-2.0, -1.0, 0.0, 1.0, 2.0):
+                    sx = int(round(nx + perp_x * off))
+                    sy = int(round(ny + perp_y * off))
+                    if 0 <= sx < width and 0 <= sy < height:
+                        diff = float(np.sqrt(np.mean((rgb_f[sy, sx] - ref_rgb) ** 2)))
+                        if diff < best_diff:
+                            best_diff = diff
+                            best_x = float(sx)
+                            best_y = float(sy)
+
+                ix, iy = int(round(best_x)), int(round(best_y))
+                if fg_core[iy, ix]:
+                    break
+                if best_diff > 0.14 or support_plane_suppression[iy, ix] >= 0.40:
+                    break
+                if near_cost_advantage[iy, ix] < -0.015 and bg_refocus_residual[iy, ix] < 0.05:
+                    break
+
+                side_diffs: list[float] = []
+                for sign in (-1.0, 1.0):
+                    bx = int(np.clip(round(best_x + sign * perp_x * bg_offset), 0, width - 1))
+                    by = int(np.clip(round(best_y + sign * perp_y * bg_offset), 0, height - 1))
+                    side_diffs.append(float(np.sqrt(np.mean((rgb_f[by, bx] - ref_rgb) ** 2))))
+                if max(side_diffs) < 0.12:
+                    break
+
+                step_vx = best_x - cur_x
+                step_vy = best_y - cur_y
+                step_norm = float(np.hypot(step_vx, step_vy))
+                if step_norm > 0.5:
+                    dx = 0.75 * dx + 0.25 * (step_vx / step_norm)
+                    dy = 0.75 * dy + 0.25 * (step_vy / step_norm)
+                    d_norm = max(float(np.hypot(dx, dy)), 1e-6)
+                    dx /= d_norm
+                    dy /= d_norm
+
+                cur_x, cur_y = best_x, best_y
+                traced_dist += step_px
+
+                r_int = max(1, int(round(half_w)))
+                y0 = max(0, iy - r_int)
+                y1 = min(height, iy + r_int + 1)
+                x0 = max(0, ix - r_int)
+                x1 = min(width, ix + r_int + 1)
+                patch = rgb_f[y0:y1, x0:x1]
+                p_diff = np.sqrt(np.mean((patch - ref_rgb[None, None, :]) ** 2, axis=-1))
+                extended_mask[y0:y1, x0:x1] |= (p_diff <= 0.14) & (
+                    support_plane_suppression[y0:y1, x0:x1] < 0.40
+                )
+
+                if traced_dist - last_pt_dist >= prompt_interval:
+                    extra_points.append((cur_x, cur_y))
+                    last_pt_dist = traced_dist
+
+            if traced_dist >= 6.0 and traced_dist - last_pt_dist >= 0.4 * prompt_interval:
+                extra_points.append((cur_x, cur_y))
+
+    return extended_mask, extra_points[:10]
+
+
 def _build_prompts_from_regions(
     fg_core: np.ndarray,
     support_core: np.ndarray,
@@ -380,6 +572,7 @@ def _build_prompts_from_regions(
     threshold: float,
     sep: float,
     max_pos_points: int = 14,
+    extra_pos_points: list[tuple[float, float]] | None = None,
 ) -> Sam2PromptBundle:
     height, width = int(suppressed_closeness.shape[0]), int(suppressed_closeness.shape[1])
     min_dim = float(min(height, width))
@@ -392,6 +585,11 @@ def _build_prompts_from_regions(
         max_points=max_pos_points,
         min_spacing=spacing,
     )
+    if extra_pos_points:
+        min_extra_sq = float((0.40 * spacing) ** 2)
+        for pt in extra_pos_points:
+            if all((pt[0] - sx) ** 2 + (pt[1] - sy) ** 2 >= min_extra_sq for sx, sy in pos_points):
+                pos_points.append(pt)
 
     neg_points: list[tuple[float, float]] = []
     if int(support_core.sum()) >= 32:
@@ -411,24 +609,36 @@ def _build_prompts_from_regions(
         )
 
     if int(bg_core.sum()) >= 32:
-        bg_erode = max(3, min(14, int(min_dim // 42)))
-        bg_interior = ndimage.binary_erosion(bg_core, iterations=bg_erode)
-        if int(bg_interior.sum()) < 16:
-            bg_interior = bg_core
         bg_dist = np.asarray(ndimage.distance_transform_edt(bg_core), dtype=np.float32)
         bg_score = (
             (1.0 - suppressed_closeness)
             + 0.30 * (1.0 - bg_refocus_residual)
             + 0.25 * _robust_normalize(bg_dist)
         ).astype(np.float32)
-        neg_points.extend(
-            _select_farthest_points(
-                bg_interior,
-                bg_score,
-                max_points=4,
-                min_spacing=spacing,
-            )
+
+        comp_neg = _sample_enclosed_bg_points(
+            bg_core=bg_core,
+            fg_core=fg_core,
+            bg_score=bg_score,
+            max_comp_points=6,
+            min_spacing=spacing,
         )
+        neg_points.extend(comp_neg)
+
+        bg_erode = max(3, min(14, int(min_dim // 42)))
+        bg_interior = ndimage.binary_erosion(bg_core, iterations=bg_erode)
+        if int(bg_interior.sum()) < 16:
+            bg_interior = bg_core
+        global_neg = _select_farthest_points(
+            bg_interior,
+            bg_score,
+            max_points=4,
+            min_spacing=spacing,
+        )
+        min_neg_sq = float((0.50 * spacing) ** 2)
+        for pt in global_neg:
+            if all((pt[0] - sx) ** 2 + (pt[1] - sy) ** 2 >= min_neg_sq for sx, sy in neg_points):
+                neg_points.append(pt)
 
     box_thresh = max(0.28, threshold - 0.10 * sep)
     broad_fg = (
@@ -459,6 +669,13 @@ def _build_prompts_from_regions(
             y0 = max(0.0, float(by.min()) - pad_top)
             x1 = min(float(width - 1), float(bx.max()) + pad_x)
             y1 = min(float(height - 1), float(by.max()) + pad_bottom)
+            if extra_pos_points:
+                ex = [p[0] for p in extra_pos_points]
+                ey = [p[1] for p in extra_pos_points]
+                x0 = max(0.0, min(x0, min(ex) - pad_x))
+                y0 = max(0.0, min(y0, min(ey) - pad_top))
+                x1 = min(float(width - 1), max(x1, max(ex) + pad_x))
+                y1 = min(float(height - 1), max(y1, max(ey) + pad_bottom))
             if x1 > x0 + 2.0 and y1 > y0 + 2.0:
                 box_xyxy = (x0, y0, x1, y1)
 
@@ -499,14 +716,16 @@ def extract_sam2_prompts(
     )
 
 
-def _prune_sam2_mask_with_4d_and_color(
+def _prune_sam2_mask_region_level(
     sam2_prob: Float32Array,
     near_cost_advantage: Float32Array,
     bg_refocus_residual: Float32Array,
     near_residual: Float32Array,
     support_plane_suppression: Float32Array,
     center_rgb_u8: UInt8Image | None = None,
-) -> Float32Array:
+    suppressed_closeness: Float32Array | None = None,
+    mono_norm: Float32Array | None = None,
+) -> tuple[Float32Array, np.ndarray]:
     shapes = (
         sam2_prob.shape,
         near_cost_advantage.shape,
@@ -526,20 +745,22 @@ def _prune_sam2_mask_with_4d_and_color(
         if not bool(np.isfinite(arr).all()):
             raise ValueError("4D 门控融合输入包含非有限数值（NaN/Inf）。")
 
+    height, width = int(sam2_prob.shape[0]), int(sam2_prob.shape[1])
     sam_clamped = np.clip(sam2_prob, 0.0, 1.0).astype(np.float32, copy=False)
+    sam_fg = sam_clamped >= 0.45
+    adv_lo, _ = _adaptive_bg_adv_thresholds(near_cost_advantage)
 
-    adv_lo, adv_hi = _adaptive_bg_adv_thresholds(near_cost_advantage)
-    adv_span = max(adv_hi - adv_lo, 0.010)
+    verified_slits = np.zeros((height, width), dtype=np.bool_)
+    region_holes = np.zeros((height, width), dtype=np.bool_)
 
-    bg_beats_near = np.clip((-near_cost_advantage - adv_lo) / adv_span, 0.0, 1.0).astype(np.float32)
-    bg_resid_zero = np.clip((0.24 - bg_refocus_residual) / 0.14, 0.0, 1.0).astype(np.float32)
-    hole_weight = (bg_beats_near * bg_resid_zero).astype(np.float32)
-
-    if center_rgb_u8 is not None and center_rgb_u8.shape[:2] == sam_clamped.shape:
-        sam_fg = sam_clamped >= 0.45
-        if bool(np.any(sam_fg)):
+    if bool(np.any(sam_fg)):
+        if center_rgb_u8 is not None and center_rgb_u8.shape[:2] == (height, width):
             rgb_f = center_rgb_u8.astype(np.float32) / 255.0
-            bar_anchor = sam_fg & (hole_weight < 0.35) & (near_cost_advantage >= -0.012)
+            bar_anchor = (
+                sam_fg & (near_cost_advantage >= -0.012) & (support_plane_suppression < 0.35)
+            )
+            if suppressed_closeness is not None:
+                bar_anchor &= suppressed_closeness >= 0.20
             if int(bar_anchor.sum()) >= 32:
                 anchor_f = bar_anchor.astype(np.float32)
                 win_size = 19
@@ -557,61 +778,92 @@ def _prune_sam2_mask_with_4d_and_color(
                 slit_cand = (
                     sam_fg
                     & has_local_bar
-                    & (color_diff >= 0.20)
-                    & (bg_refocus_residual <= 0.45)
-                    & (near_cost_advantage < -0.003)
-                    & (near_residual < 0.15)
+                    & (color_diff >= 0.16)
+                    & (bg_refocus_residual <= 0.48)
+                    & (near_cost_advantage < 0.004)
+                    & (near_residual < 0.20)
                 )
                 if bool(np.any(slit_cand)):
                     slit_dist = np.asarray(
                         ndimage.distance_transform_edt(slit_cand), dtype=np.float32
                     )
-                    slit_labeled, n_slit = ndimage.label(slit_cand)
-                    max_d_per = ndimage.maximum(
-                        slit_dist, labels=slit_labeled, index=np.arange(1, n_slit + 1)
-                    )
-                    narrow_ids = np.nonzero(np.asarray(max_d_per, dtype=np.float32) <= 5.5)[0] + 1
-                    narrow_slit = np.isin(slit_labeled, narrow_ids)
-                    slit_color_w = (
-                        np.clip((color_diff - 0.15) / 0.14, 0.0, 1.0)
-                        * np.clip((0.50 - bg_refocus_residual) / 0.20, 0.0, 1.0)
-                    ).astype(np.float32)
-                    hole_weight = np.where(
-                        narrow_slit,
-                        np.maximum(hole_weight, slit_color_w),
-                        hole_weight,
-                    ).astype(np.float32, copy=False)
+                    slit_lbl, n_slit = ndimage.label(slit_cand)
+                    slit_counts = np.bincount(slit_lbl.ravel())
+                    min_slit_area = max(10, int(0.00004 * height * width))
+                    for cid in range(1, n_slit + 1):
+                        if int(slit_counts[cid]) < min_slit_area:
+                            continue
+                        comp_m = slit_lbl == cid
+                        max_d = float(slit_dist[comp_m].max())
+                        if max_d > 6.5:
+                            continue
+                        sy, sx = np.nonzero(comp_m)
+                        y_span = float(sy.max() - sy.min() + 1)
+                        x_span = float(sx.max() - sx.min() + 1)
+                        major_span = max(y_span, x_span)
+                        if major_span < max(12.0, 2.5 * (2.0 * max_d)):
+                            continue
+                        if (
+                            float(color_diff[comp_m].mean()) >= 0.22
+                            and float(near_cost_advantage[comp_m].mean()) < -0.005
+                            and float(bg_refocus_residual[comp_m].mean()) <= 0.36
+                        ):
+                            verified_slits |= comp_m
 
-        hole_bin = hole_weight >= 0.35
-        if bool(np.any(hole_bin)):
-            h_lbl, h_num = ndimage.label(hole_bin)
-            if h_num > 0:
-                h_counts = np.bincount(h_lbl.ravel())
-                min_hole_area = max(24, int(0.00010 * sam_clamped.shape[0] * sam_clamped.shape[1]))
-                valid_holes = np.nonzero(
-                    (np.arange(h_counts.size) > 0) & (h_counts >= min_hole_area)
-                )[0]
-                keep_hole_mask = (
-                    np.isin(h_lbl, valid_holes)
-                    if valid_holes.size > 0
-                    else np.zeros_like(hole_bin)
-                )
-                hole_weight = np.where(keep_hole_mask, hole_weight, np.float32(0.0)).astype(
-                    np.float32, copy=False
-                )
+        if suppressed_closeness is not None and mono_norm is not None:
+            non_sup = support_plane_suppression < 0.30
+            vals = suppressed_closeness[non_sup] if bool(np.any(non_sup)) else suppressed_closeness
+            thr, _, _ = _otsu_threshold(vals)
+            close_gate = min(0.34, max(0.22, thr))
+            wide_bg_cand = (
+                sam_fg
+                & (near_cost_advantage <= 0.008)
+                & (bg_refocus_residual < 0.18)
+                & (near_residual < 0.10)
+                & (suppressed_closeness <= close_gate)
+                & (mono_norm <= 0.35)
+            )
+            min_wide_area = max(24, int(0.00025 * height * width))
+            adv_req = 0.007
+            bg_res_req = 0.15
+        else:
+            wide_bg_cand = (
+                sam_fg
+                & (near_cost_advantage < -adv_lo)
+                & (bg_refocus_residual < 0.24)
+                & (near_residual < 0.12)
+            )
+            min_wide_area = max(12, int(0.0002 * height * width))
+            adv_req = -adv_lo
+            bg_res_req = 0.22
 
+        if bool(np.any(wide_bg_cand)):
+            bg_lbl, n_bg = ndimage.label(wide_bg_cand)
+            bg_counts = np.bincount(bg_lbl.ravel())
+            bg_dist = (
+                np.asarray(ndimage.distance_transform_edt(wide_bg_cand), dtype=np.float32)
+                if suppressed_closeness is not None and mono_norm is not None
+                else None
+            )
+            for cid in range(1, n_bg + 1):
+                if int(bg_counts[cid]) < min_wide_area:
+                    continue
+                comp_m = bg_lbl == cid
+                if bg_dist is not None and float(bg_dist[comp_m].max()) < 3.5:
+                    continue
+                if (
+                    float(near_cost_advantage[comp_m].mean()) <= adv_req
+                    and float(bg_refocus_residual[comp_m].mean()) < bg_res_req
+                ):
+                    region_holes |= comp_m
+
+    all_holes = verified_slits | region_holes
     support_gate = np.clip((support_plane_suppression - 0.35) / 0.40, 0.0, 1.0).astype(np.float32)
-    pruned_sam = sam_clamped * (1.0 - hole_weight) * (1.0 - support_gate)
+    pruned = sam_clamped * (1.0 - support_gate)
+    if bool(np.any(all_holes)):
+        pruned = np.where(all_holes, np.float32(0.0), pruned).astype(np.float32, copy=False)
 
-    fine_near_res = np.clip((near_residual - 0.28) / 0.25, 0.0, 1.0).astype(np.float32)
-    fine_near_cost = np.clip((near_cost_advantage - 0.002) / 0.012, 0.0, 1.0).astype(np.float32)
-    fine_support_keep = (1.0 - np.clip(support_plane_suppression / 0.50, 0.0, 1.0)).astype(
-        np.float32
-    )
-    fine_near_mask = (fine_near_res * fine_near_cost * fine_support_keep).astype(np.float32)
-
-    fused = np.maximum(pruned_sam, fine_near_mask)
-    return np.ascontiguousarray(np.clip(fused, 0.0, 1.0), dtype=np.float32)
+    return np.ascontiguousarray(np.clip(pruned, 0.0, 1.0), dtype=np.float32), verified_slits
 
 
 def prune_sam2_mask_with_4d_physics(
@@ -621,14 +873,51 @@ def prune_sam2_mask_with_4d_physics(
     near_residual: Float32Array,
     support_plane_suppression: Float32Array,
 ) -> Float32Array:
-    return _prune_sam2_mask_with_4d_and_color(
+    pruned, _ = _prune_sam2_mask_region_level(
         sam2_prob=sam2_prob,
         near_cost_advantage=near_cost_advantage,
         bg_refocus_residual=bg_refocus_residual,
         near_residual=near_residual,
         support_plane_suppression=support_plane_suppression,
-        center_rgb_u8=None,
     )
+    return pruned
+
+
+def _cleanup_tiny_fragments(
+    fg_bool: np.ndarray,
+    verified_slits: np.ndarray | None = None,
+) -> np.ndarray:
+    height, width = int(fg_bool.shape[0]), int(fg_bool.shape[1])
+    cleaned = fg_bool.copy()
+
+    min_fg_area = max(24, int(0.00018 * height * width))
+    fg_lbl, n_fg = ndimage.label(cleaned)
+    if n_fg > 0:
+        counts = np.bincount(fg_lbl.ravel())
+        keep_ids = np.nonzero((np.arange(counts.size) > 0) & (counts >= min_fg_area))[0]
+        if keep_ids.size > 0:
+            cleaned = np.isin(fg_lbl, keep_ids)
+
+    min_hole_area = max(28, int(0.00045 * height * width))
+    bg_lbl, n_bg = ndimage.label(~cleaned)
+    if n_bg > 0:
+        bg_counts = np.bincount(bg_lbl.ravel())
+        border_ids = set(
+            np.unique(
+                np.concatenate([bg_lbl[0, :], bg_lbl[-1, :], bg_lbl[:, 0], bg_lbl[:, -1]])
+            ).tolist()
+        )
+        fill_ids: list[int] = []
+        for cid in range(1, n_bg + 1):
+            if cid in border_ids or int(bg_counts[cid]) >= min_hole_area:
+                continue
+            if verified_slits is not None and bool(np.any((bg_lbl == cid) & verified_slits)):
+                continue
+            fill_ids.append(cid)
+        if fill_ids:
+            cleaned |= np.isin(bg_lbl, np.asarray(fill_ids, dtype=bg_lbl.dtype))
+
+    return cleaned
 
 
 def expand_foreground_disparity(
@@ -749,116 +1038,97 @@ def _select_physics_aligned_candidate(
     return best_prob
 
 
-def _should_use_tiled_sam2(
-    broad_fg: np.ndarray,
-    height: int,
-    width: int,
-) -> bool:
-    if height < 128 or width < 128 or not bool(np.any(broad_fg)):
-        return False
-
-    labeled, num_comp = ndimage.label(broad_fg)
-    min_comp = max(48, int(0.002 * height * width))
-    if num_comp == 0:
-        return False
-    counts = np.bincount(labeled.ravel())
-    keep_ids = np.nonzero((np.arange(counts.size) > 0) & (counts >= min_comp))[0]
-    if keep_ids.size == 0:
-        return False
-
-    sig_fg = np.isin(labeled, keep_ids)
-    edge_w = max(4, int(0.02 * width))
-    left_rows = np.any(sig_fg[:, :edge_w], axis=1)
-    right_rows = np.any(sig_fg[:, width - edge_w :], axis=1)
-    left_cov = float(left_rows.mean())
-    right_cov = float(right_rows.mean())
-    return max(left_cov, right_cov) >= 0.35
-
-
-def _tile_blend_weights_1d(length: int, fade_start: int, fade_end: int) -> Float32Array:
-    w = np.ones(length, dtype=np.float32)
-    if fade_start > 0:
-        n = min(fade_start, length)
-        t = np.linspace(0.0, np.pi, n, dtype=np.float32)
-        w[:n] = 0.5 * (1.0 - np.cos(t)) + 1e-3
-    if fade_end > 0:
-        n = min(fade_end, length)
-        t = np.linspace(0.0, np.pi, n, dtype=np.float32)
-        w[length - n :] = np.minimum(w[length - n :], 0.5 * (1.0 + np.cos(t)) + 1e-3)
-    return w
-
-
-def _predict_tile_with_component_recovery(
-    tile_rgb: UInt8Image,
+def _run_unified_sam2_pipeline(
+    center_rgb_u8: UInt8Image,
     sam2_segmenter: MaskPromptSegmenter,
-    tile_fg: np.ndarray,
-    tile_support_core: np.ndarray,
-    tile_bg_core: np.ndarray,
-    tile_prior_fg: np.ndarray,
-    tile_suppressed: Float32Array,
-    tile_near_res: Float32Array,
-    tile_bg_res: Float32Array,
-    tile_near_adv: Float32Array,
-    tile_support: Float32Array,
-    threshold: float,
-    mu_bg: float,
-    sep: float,
-) -> Float32Array:
-    tile_h, tile_w = int(tile_rgb.shape[0]), int(tile_rgb.shape[1])
-    tile_prompts = _build_prompts_from_regions(
-        fg_core=tile_fg,
-        support_core=tile_support_core,
-        bg_core=tile_bg_core,
-        suppressed_closeness=tile_suppressed,
-        near_residual=tile_near_res,
-        bg_refocus_residual=tile_bg_res,
-        near_cost_advantage=tile_near_adv,
-        support_plane_suppression=tile_support,
+    suppressed_closeness: Float32Array,
+    near_residual: Float32Array,
+    bg_refocus_residual: Float32Array,
+    near_cost_advantage: Float32Array,
+    support_plane_suppression: Float32Array,
+) -> Float32Array | None:
+    height, width = int(center_rgb_u8.shape[0]), int(center_rgb_u8.shape[1])
+    _, fg_core, support_core, bg_core, confirmed_bg, threshold, _, sep = _compute_fg_bg_regions(
+        suppressed_closeness=suppressed_closeness,
+        near_residual=near_residual,
+        bg_refocus_residual=bg_refocus_residual,
+        near_cost_advantage=near_cost_advantage,
+        support_plane_suppression=support_plane_suppression,
+    )
+    extended_wire_mask, wire_pos_points = _extend_thin_wire_skeletons(
+        fg_core=fg_core,
+        center_rgb_u8=center_rgb_u8,
+        near_cost_advantage=near_cost_advantage,
+        bg_refocus_residual=bg_refocus_residual,
+        support_plane_suppression=support_plane_suppression,
+    )
+
+    main_prompts = _build_prompts_from_regions(
+        fg_core=fg_core,
+        support_core=support_core,
+        bg_core=bg_core,
+        suppressed_closeness=suppressed_closeness,
+        near_residual=near_residual,
+        bg_refocus_residual=bg_refocus_residual,
+        near_cost_advantage=near_cost_advantage,
+        support_plane_suppression=support_plane_suppression,
         threshold=threshold,
         sep=sep,
-        max_pos_points=10,
+        max_pos_points=14,
+        extra_pos_points=wire_pos_points,
     )
-    if not tile_prompts.point_coords and tile_prompts.box_xyxy is None:
-        return np.zeros((tile_h, tile_w), dtype=np.float32)
+    if not main_prompts.point_coords and main_prompts.box_xyxy is None:
+        return None
 
-    tile_cands = sam2_segmenter.predict_mask_candidates(
-        image_rgb=tile_rgb,
-        point_coords=tile_prompts.point_coords,
-        point_labels=tile_prompts.point_labels,
-        box_xyxy=tile_prompts.box_xyxy,
+    broad_otsu = (
+        ((suppressed_closeness >= threshold) | (near_residual >= 0.40))
+        & (support_plane_suppression < 0.35)
+        & (~confirmed_bg)
     )
+    physics_prior_fg = fg_core | broad_otsu | extended_wire_mask
     non_fg_bg = (
-        tile_bg_core
+        bg_core
         | (
-            (tile_suppressed < max(0.18, threshold * 0.62))
-            & (~tile_fg)
-            & (tile_near_res < 0.15)
+            (suppressed_closeness < max(0.18, threshold * 0.62))
+            & (~fg_core)
+            & (~extended_wire_mask)
+            & (near_residual < 0.15)
         )
     )
-    tile_bg_interior = ndimage.binary_erosion(non_fg_bg, iterations=2)
-    if int(tile_bg_interior.sum()) < 16:
-        tile_bg_interior = non_fg_bg
+    bg_interior = ndimage.binary_erosion(non_fg_bg, iterations=2)
+    if int(bg_interior.sum()) < 16:
+        bg_interior = non_fg_bg
 
-    tile_prob = _select_physics_aligned_candidate(
-        candidates=tile_cands,
-        prompts=tile_prompts,
-        physics_prior_fg=tile_prior_fg,
-        support_plane_suppression=tile_support,
-        bg_core=tile_bg_interior,
+    candidates = sam2_segmenter.predict_mask_candidates(
+        image_rgb=center_rgb_u8,
+        point_coords=main_prompts.point_coords,
+        point_labels=main_prompts.point_labels,
+        box_xyxy=main_prompts.box_xyxy,
+    )
+    sam_prob = _select_physics_aligned_candidate(
+        candidates=candidates,
+        prompts=main_prompts,
+        physics_prior_fg=physics_prior_fg,
+        support_plane_suppression=support_plane_suppression,
+        bg_core=bg_interior,
     )
 
     neg_pts = [
         pt
-        for pt, lbl in zip(tile_prompts.point_coords, tile_prompts.point_labels, strict=True)
+        for pt, lbl in zip(main_prompts.point_coords, main_prompts.point_labels, strict=True)
         if lbl == 0
     ]
-    min_uncov_area = max(32, int(0.0018 * tile_h * tile_w))
-    large_comp_area = max(96, int(0.006 * tile_h * tile_w))
-    tried_mask = np.zeros((tile_h, tile_w), dtype=np.bool_)
-    for _ in range(5):
-        uncovered = tile_fg & (tile_prob < 0.45) & (~tried_mask)
+    recall_target = fg_core | extended_wire_mask
+    min_uncov_area = max(32, int(0.0008 * height * width))
+    large_comp_area = max(96, int(0.005 * height * width))
+    cluster_radius = max(40, int(0.16 * max(height, width)))
+    tried_mask = np.zeros((height, width), dtype=np.bool_)
+
+    for _ in range(20):
+        uncovered = recall_target & (sam_prob < 0.45) & (~tried_mask)
         if int(uncovered.sum()) < min_uncov_area:
             break
+
         raw_lbl, n_raw = ndimage.label(uncovered)
         comp_mask: np.ndarray | None = None
         if n_raw > 0:
@@ -870,7 +1140,7 @@ def _predict_tile_with_component_recovery(
                 if area < large_comp_area:
                     continue
                 comp_m = raw_lbl == cid
-                weight = float(area) * (0.25 + float(tile_suppressed[comp_m].mean()))
+                weight = float(area) * (0.25 + float(suppressed_closeness[comp_m].mean()))
                 if weight > best_weight:
                     best_weight = weight
                     best_cid = cid
@@ -878,7 +1148,7 @@ def _predict_tile_with_component_recovery(
                 comp_mask = raw_lbl == best_cid
 
         if comp_mask is None:
-            grouped = ndimage.binary_dilation(uncovered, iterations=4)
+            grouped = ndimage.binary_dilation(uncovered, iterations=5)
             grp_lbl, n_grp = ndimage.label(grouped)
             best_gid = 0
             best_weight = 0.0
@@ -887,7 +1157,7 @@ def _predict_tile_with_component_recovery(
                 area = int(comp_m.sum())
                 if area < min_uncov_area:
                     continue
-                weight = float(area) * (0.25 + float(tile_suppressed[comp_m].mean()))
+                weight = float(area) * (0.25 + float(suppressed_closeness[comp_m].mean()))
                 if weight > best_weight:
                     best_weight = weight
                     best_gid = gid
@@ -897,249 +1167,126 @@ def _predict_tile_with_component_recovery(
         if comp_mask is None:
             break
 
-        tried_mask |= comp_mask
+        cy, cx = np.nonzero(comp_mask)
+        box_area = int((cy.max() - cy.min() + 1) * (cx.max() - cx.min() + 1))
+        if box_area > int(0.20 * height * width):
+            comp_dist = np.asarray(ndimage.distance_transform_edt(comp_mask), dtype=np.float32)
+            seed_scores = suppressed_closeness[cy, cx] + 0.35 * _robust_normalize(comp_dist)[cy, cx]
+            seed_i = int(np.argmax(seed_scores))
+            sy_c, sx_c = int(cy[seed_i]), int(cx[seed_i])
+            win_y0 = max(0, sy_c - cluster_radius)
+            win_y1 = min(height, sy_c + cluster_radius + 1)
+            win_x0 = max(0, sx_c - cluster_radius)
+            win_x1 = min(width, sx_c + cluster_radius + 1)
+            local_mask = np.zeros_like(comp_mask)
+            local_mask[win_y0:win_y1, win_x0:win_x1] = comp_mask[win_y0:win_y1, win_x0:win_x1]
+            if int(local_mask.sum()) >= min_uncov_area:
+                comp_mask = local_mask
+                cy, cx = np.nonzero(comp_mask)
+
         comp_pos = _sample_ridge_points_per_component(
             fg_core=comp_mask,
-            scores=tile_suppressed,
-            max_points=8,
-            min_spacing=max(6.0, 0.05 * float(min(tile_h, tile_w))),
+            scores=suppressed_closeness,
+            max_points=6,
+            min_spacing=max(6.0, 0.04 * float(min(height, width))),
         )
         if not comp_pos:
+            tried_mask |= comp_mask
             continue
-        cy, cx = np.nonzero(comp_mask)
-        pad_x = max(4.0, 0.03 * float(tile_w))
-        pad_y = max(4.0, 0.03 * float(tile_h))
-        comp_box = (
-            max(0.0, float(cx.min()) - pad_x),
-            max(0.0, float(cy.min()) - pad_y),
-            min(float(tile_w - 1), float(cx.max()) + pad_x),
-            min(float(tile_h - 1), float(cy.max()) + pad_y),
+        pad_x = max(4.0, 0.03 * float(width))
+        pad_y = max(4.0, 0.03 * float(height))
+        bx0 = max(0.0, float(cx.min()) - pad_x)
+        by0 = max(0.0, float(cy.min()) - pad_y)
+        bx1 = min(float(width - 1), float(cx.max()) + pad_x)
+        by1 = min(float(height - 1), float(cy.max()) + pad_y)
+
+        crop_pad_x = max(32, int(0.20 * (bx1 - bx0)))
+        crop_pad_y = max(32, int(0.20 * (by1 - by0)))
+        crop_x0 = max(0, int(np.floor(bx0)) - crop_pad_x)
+        crop_y0 = max(0, int(np.floor(by0)) - crop_pad_y)
+        crop_x1 = min(width, int(np.ceil(bx1)) + crop_pad_x + 1)
+        crop_y1 = min(height, int(np.ceil(by1)) + crop_pad_y + 1)
+        if (crop_y1 - crop_y0) < 32 or (crop_x1 - crop_x0) < 32:
+            crop_x0, crop_y0, crop_x1, crop_y1 = 0, 0, width, height
+
+        mid_x = 0.5 * (bx0 + bx1)
+        mid_y = 0.5 * (by0 + by1)
+        comp_excl = ndimage.binary_dilation(comp_mask, iterations=12)
+        local_neg = [
+            pt
+            for pt in neg_pts
+            if (bx0 <= pt[0] <= bx1)
+            and (by0 <= pt[1] <= by1)
+            and not comp_excl[
+                int(np.clip(round(pt[1]), 0, height - 1)),
+                int(np.clip(round(pt[0]), 0, width - 1)),
+            ]
+        ]
+        if len(local_neg) > 2:
+            local_neg = sorted(
+                local_neg, key=lambda p: (p[0] - mid_x) ** 2 + (p[1] - mid_y) ** 2
+            )[:2]
+
+        crop_pos = [(px - float(crop_x0), py - float(crop_y0)) for px, py in comp_pos]
+        crop_neg = [(nx - float(crop_x0), ny - float(crop_y0)) for nx, ny in local_neg]
+        crop_box = (
+            bx0 - float(crop_x0),
+            by0 - float(crop_y0),
+            bx1 - float(crop_x0),
+            by1 - float(crop_y0),
         )
         comp_prompts = Sam2PromptBundle(
-            point_coords=tuple(comp_pos + neg_pts),
-            point_labels=tuple([1] * len(comp_pos) + [0] * len(neg_pts)),
-            box_xyxy=comp_box,
+            point_coords=tuple(crop_pos + crop_neg),
+            point_labels=tuple([1] * len(crop_pos) + [0] * len(crop_neg)),
+            box_xyxy=crop_box,
         )
+        crop_rgb = np.ascontiguousarray(center_rgb_u8[crop_y0:crop_y1, crop_x0:crop_x1])
+        crop_comp = comp_mask[crop_y0:crop_y1, crop_x0:crop_x1]
+        crop_prior = physics_prior_fg[crop_y0:crop_y1, crop_x0:crop_x1]
+        crop_support = support_plane_suppression[crop_y0:crop_y1, crop_x0:crop_x1]
+        crop_bg = bg_interior[crop_y0:crop_y1, crop_x0:crop_x1]
+
         comp_cands = sam2_segmenter.predict_mask_candidates(
-            image_rgb=tile_rgb,
+            image_rgb=crop_rgb,
             point_coords=comp_prompts.point_coords,
             point_labels=comp_prompts.point_labels,
             box_xyxy=comp_prompts.box_xyxy,
         )
-        comp_prob = _select_physics_aligned_candidate(
+        crop_prob = _select_physics_aligned_candidate(
             candidates=comp_cands,
             prompts=comp_prompts,
-            physics_prior_fg=comp_mask,
-            support_plane_suppression=tile_support,
-            bg_core=tile_bg_interior,
+            physics_prior_fg=crop_prior,
+            support_plane_suppression=crop_support,
+            bg_core=crop_bg,
         )
-        comp_fg = comp_prob >= 0.5
-        bg_leak = float(np.logical_and(comp_fg, tile_bg_interior).sum()) / float(
-            max(1, int(comp_fg.sum()))
+        crop_fg = crop_prob >= 0.5
+        bg_leak = float(np.logical_and(crop_fg, crop_bg).sum()) / float(max(1, int(crop_fg.sum())))
+        support_leak = float(np.logical_and(crop_fg, crop_support >= 0.55).sum()) / float(
+            max(1, int(crop_fg.sum()))
         )
-        leak_lim = 0.26 if int(comp_mask.sum()) < int(0.015 * tile_h * tile_w) else 0.18
-        if bg_leak < leak_lim and float(comp_fg[comp_mask].mean()) > 0.25:
-            tile_prob = np.maximum(tile_prob, comp_prob).astype(np.float32, copy=False)
+        leak_lim = 0.24 if int(comp_mask.sum()) < int(0.015 * height * width) else 0.16
+        cov = float(crop_fg[crop_comp].mean())
+        min_cov = 0.15 if bg_leak < 0.05 else 0.25
+        if bg_leak < leak_lim and support_leak < 0.20 and cov > min_cov:
+            sam_prob[crop_y0:crop_y1, crop_x0:crop_x1] = np.maximum(
+                sam_prob[crop_y0:crop_y1, crop_x0:crop_x1], crop_prob
+            ).astype(np.float32, copy=False)
+            covered_now = np.zeros_like(comp_mask)
+            covered_now[crop_y0:crop_y1, crop_x0:crop_x1] = crop_comp & crop_fg
+            tried_mask |= covered_now
+        else:
+            tried_mask |= comp_mask
 
-    fg_near_zone = ndimage.binary_dilation(tile_fg | tile_prior_fg, iterations=5)
-    far_bg_spill = (
-        (~fg_near_zone)
-        & (tile_suppressed < max(0.08, 0.70 * mu_bg))
-        & (tile_near_res < 0.05)
-    )
-    if bool(np.any(far_bg_spill)):
-        tile_prob = np.where(far_bg_spill, np.float32(0.0), tile_prob).astype(
-            np.float32, copy=False
-        )
+    if bool(np.any(extended_wire_mask)):
+        sam_seed = ndimage.binary_dilation(sam_prob >= 0.5, iterations=2)
+        ext_lbl, n_ext = ndimage.label(extended_wire_mask)
+        if n_ext > 0:
+            connected_ids = np.unique(ext_lbl[extended_wire_mask & sam_seed])
+            connected_ids = connected_ids[connected_ids > 0]
+            if connected_ids.size > 0:
+                wire_fill = np.isin(ext_lbl, connected_ids) & (support_plane_suppression < 0.35)
+                sam_prob = np.where(wire_fill, np.maximum(sam_prob, np.float32(0.90)), sam_prob)
 
-    return tile_prob
-
-
-def _run_sam2_with_recall(
-    center_rgb_u8: UInt8Image,
-    sam2_segmenter: MaskPromptSegmenter,
-    prompts: Sam2PromptBundle,
-    suppressed_closeness: Float32Array,
-    near_residual: Float32Array,
-    bg_refocus_residual: Float32Array,
-    near_cost_advantage: Float32Array,
-    support_plane_suppression: Float32Array,
-) -> Float32Array:
-    height, width = int(center_rgb_u8.shape[0]), int(center_rgb_u8.shape[1])
-    otsu_fg, fg_core, support_core, bg_core, confirmed_bg, threshold, mu_bg, sep = (
-        _compute_fg_bg_regions(
-            suppressed_closeness=suppressed_closeness,
-            near_residual=near_residual,
-            bg_refocus_residual=bg_refocus_residual,
-            near_cost_advantage=near_cost_advantage,
-            support_plane_suppression=support_plane_suppression,
-        )
-    )
-    broad_otsu = (
-        ((suppressed_closeness >= threshold) | (near_residual >= 0.40))
-        & (support_plane_suppression < 0.35)
-        & (~confirmed_bg)
-    )
-    physics_prior_fg = fg_core | broad_otsu
-
-    if not _should_use_tiled_sam2(broad_otsu, height, width):
-        solid_prompts = _build_prompts_from_regions(
-            fg_core=otsu_fg,
-            support_core=support_core,
-            bg_core=bg_core,
-            suppressed_closeness=suppressed_closeness,
-            near_residual=near_residual,
-            bg_refocus_residual=bg_refocus_residual,
-            near_cost_advantage=near_cost_advantage,
-            support_plane_suppression=support_plane_suppression,
-            threshold=threshold,
-            sep=sep,
-            max_pos_points=10,
-        )
-        active_prompts = (
-            solid_prompts
-            if (solid_prompts.point_coords or solid_prompts.box_xyxy is not None)
-            else prompts
-        )
-        candidates = sam2_segmenter.predict_mask_candidates(
-            image_rgb=center_rgb_u8,
-            point_coords=active_prompts.point_coords,
-            point_labels=active_prompts.point_labels,
-            box_xyxy=active_prompts.box_xyxy,
-        )
-        sam_prob = _select_physics_aligned_candidate(
-            candidates=candidates,
-            prompts=active_prompts,
-            physics_prior_fg=broad_otsu,
-            support_plane_suppression=support_plane_suppression,
-        )
-        strong_fg_cut = max(threshold + 0.06 * sep, 0.42)
-        uncovered = (
-            ((suppressed_closeness >= strong_fg_cut) | (near_residual >= 0.45))
-            & (support_plane_suppression < 0.15)
-            & (~confirmed_bg)
-            & (sam_prob < 0.45)
-        )
-        labeled_u, num_u = ndimage.label(uncovered)
-        min_recall_area = max(64, int(0.012 * height * width))
-        if num_u > 0:
-            u_counts = np.bincount(labeled_u.ravel())
-            large_ids = np.nonzero((np.arange(u_counts.size) > 0) & (u_counts >= min_recall_area))[
-                0
-            ]
-            if large_ids.size > 0:
-                recall_mask = np.isin(labeled_u, large_ids)
-                recall_pos = _sample_ridge_points_per_component(
-                    fg_core=recall_mask,
-                    scores=suppressed_closeness,
-                    max_points=6,
-                    min_spacing=max(8.0, 0.06 * float(min(height, width))),
-                )
-                neg_coords = [
-                    pt
-                    for pt, lbl in zip(
-                        active_prompts.point_coords, active_prompts.point_labels, strict=True
-                    )
-                    if lbl == 0
-                ]
-                if recall_pos:
-                    ry, rx = np.nonzero(recall_mask)
-                    pad_x = 0.04 * float(width)
-                    pad_y = 0.04 * float(height)
-                    recall_box = (
-                        max(0.0, float(rx.min()) - pad_x),
-                        max(0.0, float(ry.min()) - pad_y),
-                        min(float(width - 1), float(rx.max()) + pad_x),
-                        min(float(height - 1), float(ry.max()) + pad_y),
-                    )
-                    recall_prompts = Sam2PromptBundle(
-                        point_coords=tuple(recall_pos + neg_coords),
-                        point_labels=tuple([1] * len(recall_pos) + [0] * len(neg_coords)),
-                        box_xyxy=recall_box,
-                    )
-                    recall_cands = sam2_segmenter.predict_mask_candidates(
-                        image_rgb=center_rgb_u8,
-                        point_coords=recall_prompts.point_coords,
-                        point_labels=recall_prompts.point_labels,
-                        box_xyxy=recall_prompts.box_xyxy,
-                    )
-                    recall_prob = _select_physics_aligned_candidate(
-                        candidates=recall_cands,
-                        prompts=recall_prompts,
-                        physics_prior_fg=recall_mask,
-                        support_plane_suppression=support_plane_suppression,
-                    )
-                    recall_fg = recall_prob >= 0.5
-                    support_leak = float(
-                        np.logical_and(recall_fg, support_plane_suppression >= 0.55).sum()
-                    ) / float(max(1, int(recall_fg.sum())))
-                    if support_leak < 0.20:
-                        sam_prob = np.maximum(sam_prob, recall_prob).astype(
-                            np.float32, copy=False
-                        )
-        return np.ascontiguousarray(np.clip(sam_prob, 0.0, 1.0), dtype=np.float32)
-
-    y_mid_hi = min(height, int(round(0.58 * height)))
-    y_mid_lo = max(0, int(round(0.42 * height)))
-    x_mid_hi = min(width, int(round(0.58 * width)))
-    x_mid_lo = max(0, int(round(0.42 * width)))
-    ov_y = max(1, y_mid_hi - y_mid_lo)
-    ov_x = max(1, x_mid_hi - x_mid_lo)
-
-    tiles = (
-        (0, y_mid_hi, 0, x_mid_hi, 0, ov_y, 0, ov_x),
-        (0, y_mid_hi, x_mid_lo, width, 0, ov_y, ov_x, 0),
-        (y_mid_lo, height, 0, x_mid_hi, ov_y, 0, 0, ov_x),
-        (y_mid_lo, height, x_mid_lo, width, ov_y, 0, ov_x, 0),
-    )
-    prob_acc = np.zeros((height, width), dtype=np.float32)
-    weight_acc = np.zeros((height, width), dtype=np.float32)
-
-    for y0, y1, x0, x1, fy0, fy1, fx0, fx1 in tiles:
-        tile_fg = fg_core[y0:y1, x0:x1]
-        tile_h, tile_w = y1 - y0, x1 - x0
-        if int(tile_fg.sum()) < max(16, int(0.0015 * tile_h * tile_w)):
-            continue
-
-        tile_rgb = np.ascontiguousarray(center_rgb_u8[y0:y1, x0:x1])
-        tile_prob = _predict_tile_with_component_recovery(
-            tile_rgb=tile_rgb,
-            sam2_segmenter=sam2_segmenter,
-            tile_fg=tile_fg,
-            tile_support_core=support_core[y0:y1, x0:x1],
-            tile_bg_core=bg_core[y0:y1, x0:x1],
-            tile_prior_fg=physics_prior_fg[y0:y1, x0:x1],
-            tile_suppressed=suppressed_closeness[y0:y1, x0:x1],
-            tile_near_res=near_residual[y0:y1, x0:x1],
-            tile_bg_res=bg_refocus_residual[y0:y1, x0:x1],
-            tile_near_adv=near_cost_advantage[y0:y1, x0:x1],
-            tile_support=support_plane_suppression[y0:y1, x0:x1],
-            threshold=threshold,
-            mu_bg=mu_bg,
-            sep=sep,
-        )
-        wy = _tile_blend_weights_1d(tile_h, fy0, fy1)[:, None]
-        wx = _tile_blend_weights_1d(tile_w, fx0, fx1)[None, :]
-        w2d = (wy * wx).astype(np.float32)
-        prob_acc[y0:y1, x0:x1] += w2d * tile_prob
-        weight_acc[y0:y1, x0:x1] += w2d
-
-    if float(weight_acc.max()) <= 1e-6:
-        candidates = sam2_segmenter.predict_mask_candidates(
-            image_rgb=center_rgb_u8,
-            point_coords=prompts.point_coords,
-            point_labels=prompts.point_labels,
-            box_xyxy=prompts.box_xyxy,
-        )
-        sam_prob = _select_physics_aligned_candidate(
-            candidates=candidates,
-            prompts=prompts,
-            physics_prior_fg=physics_prior_fg,
-            support_plane_suppression=support_plane_suppression,
-        )
-        return np.ascontiguousarray(np.clip(sam_prob, 0.0, 1.0), dtype=np.float32)
-
-    sam_prob = np.where(weight_acc > 1e-6, prob_acc / np.maximum(weight_acc, 1e-6), 0.0)
     return np.ascontiguousarray(np.clip(sam_prob, 0.0, 1.0), dtype=np.float32)
 
 
@@ -1193,36 +1340,19 @@ def segment_center_occlusion(
         1.0,
     ).astype(np.float32, copy=False)
 
-    prob_init: Float32Array | None = None
+    raw_prob: Float32Array | None = None
     if sam2_segmenter is not None:
-        prompts = extract_sam2_prompts(
+        raw_prob = _run_unified_sam2_pipeline(
+            center_rgb_u8=center_rgb_u8,
+            sam2_segmenter=sam2_segmenter,
             suppressed_closeness=suppressed_closeness,
             near_residual=near_res_arr,
             bg_refocus_residual=bg_res_arr,
             near_cost_advantage=near_adv_arr,
             support_plane_suppression=support_arr,
         )
-        if prompts.point_coords or prompts.box_xyxy is not None:
-            sam2_prob = _run_sam2_with_recall(
-                center_rgb_u8=center_rgb_u8,
-                sam2_segmenter=sam2_segmenter,
-                prompts=prompts,
-                suppressed_closeness=suppressed_closeness,
-                near_residual=near_res_arr,
-                bg_refocus_residual=bg_res_arr,
-                near_cost_advantage=near_adv_arr,
-                support_plane_suppression=support_arr,
-            )
-            prob_init = _prune_sam2_mask_with_4d_and_color(
-                sam2_prob=sam2_prob,
-                near_cost_advantage=near_adv_arr,
-                bg_refocus_residual=bg_res_arr,
-                near_residual=near_res_arr,
-                support_plane_suppression=support_arr,
-                center_rgb_u8=center_rgb_u8,
-            )
 
-    if prob_init is None:
+    if raw_prob is None:
         non_support = support_arr < 0.30
         threshold, mu_bg, mu_fg = _otsu_threshold(
             suppressed_closeness[non_support] if bool(np.any(non_support)) else suppressed_closeness
@@ -1231,14 +1361,25 @@ def segment_center_occlusion(
         sigma = max(0.03, 0.12 * separation)
         logits = np.clip((suppressed_closeness - threshold) / sigma, -20.0, 20.0)
         raw_prob = (1.0 / (1.0 + np.exp(-logits))).astype(np.float32, copy=False)
-        prob_init = _prune_sam2_mask_with_4d_and_color(
-            sam2_prob=raw_prob,
-            near_cost_advantage=near_adv_arr,
-            bg_refocus_residual=bg_res_arr,
-            near_residual=near_res_arr,
-            support_plane_suppression=support_arr,
-            center_rgb_u8=center_rgb_u8,
-        )
+
+    prob_init, verified_slits = _prune_sam2_mask_region_level(
+        sam2_prob=raw_prob,
+        near_cost_advantage=near_adv_arr,
+        bg_refocus_residual=bg_res_arr,
+        near_residual=near_res_arr,
+        support_plane_suppression=support_arr,
+        center_rgb_u8=center_rgb_u8,
+        suppressed_closeness=suppressed_closeness,
+        mono_norm=mono_norm,
+    )
+
+    init_fg = prob_init >= 0.5
+    cleaned_init = _cleanup_tiny_fragments(init_fg, verified_slits=verified_slits)
+    prob_init = np.where(
+        cleaned_init,
+        np.maximum(prob_init, np.float32(0.85)),
+        np.minimum(prob_init, np.float32(0.10)),
+    ).astype(np.float32, copy=False)
 
     rgb_t = (
         torch.from_numpy(np.ascontiguousarray(center_rgb_u8, dtype=np.float32) / 255.0)
@@ -1251,7 +1392,12 @@ def segment_center_occlusion(
     soft_t = guided_filter_color(rgb_t, prob_t, radius=radius, eps=5e-4)[0, 0].clamp(0.0, 1.0)
     soft_np = soft_t.detach().cpu().numpy().astype(np.float32, copy=False)
 
-    fg_bool = soft_np >= 0.5
+    fg_bool = _cleanup_tiny_fragments(soft_np >= 0.5, verified_slits=verified_slits)
+    soft_np = np.where(
+        fg_bool,
+        np.maximum(soft_np, np.float32(0.502)),
+        np.minimum(soft_np, np.float32(0.498)),
+    ).astype(np.float32, copy=False)
     bg_bool = ~fg_bool
     binary_u8 = np.where(fg_bool, np.uint8(255), np.uint8(0)).astype(np.uint8, copy=False)
 

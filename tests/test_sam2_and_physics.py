@@ -80,8 +80,8 @@ def test_hypothesis_bottom_depth_ramp_suppression_bounds_and_plane_detection(
 
 
 @given(
-    height=st.integers(min_value=16, max_value=40),
-    width=st.integers(min_value=16, max_value=40),
+    height=st.integers(min_value=24, max_value=44),
+    width=st.integers(min_value=24, max_value=44),
     seed=st.integers(min_value=0, max_value=10_000),
 )
 @settings(max_examples=25, deadline=None)
@@ -91,32 +91,34 @@ def test_hypothesis_4d_hole_pruning_and_fine_union_invariants(
     seed: int,
 ) -> None:
     rng = np.random.default_rng(seed)
-    sam2_prob: Float32Array = rng.uniform(0.0, 1.0, size=(height, width)).astype(np.float32)
-    near_adv: Float32Array = rng.uniform(-0.10, 0.10, size=(height, width)).astype(np.float32)
-    bg_res: Float32Array = rng.uniform(0.0, 1.0, size=(height, width)).astype(np.float32)
-    near_res: Float32Array = rng.uniform(0.0, 1.0, size=(height, width)).astype(np.float32)
-    support: Float32Array = rng.uniform(0.0, 1.0, size=(height, width)).astype(np.float32)
+    sam2_prob: Float32Array = rng.uniform(0.65, 0.98, size=(height, width)).astype(np.float32)
+    near_adv: Float32Array = rng.uniform(0.01, 0.08, size=(height, width)).astype(np.float32)
+    bg_res: Float32Array = rng.uniform(0.30, 0.80, size=(height, width)).astype(np.float32)
+    near_res: Float32Array = rng.uniform(0.20, 0.70, size=(height, width)).astype(np.float32)
+    support: Float32Array = np.zeros((height, width), dtype=np.float32)
 
-    hole_y, hole_x = height // 4, width // 4
-    sam2_prob[hole_y, hole_x] = 0.98
-    near_adv[hole_y, hole_x] = -0.06
-    bg_res[hole_y, hole_x] = 0.01
-    near_res[hole_y, hole_x] = 0.0
-    support[hole_y, hole_x] = 0.0
+    hole_y0, hole_x0 = 2, 2
+    hole_slice = (slice(hole_y0, hole_y0 + 5), slice(hole_x0, hole_x0 + 5))
+    sam2_prob[hole_slice] = 0.98
+    near_adv[hole_slice] = -0.06
+    bg_res[hole_slice] = 0.02
+    near_res[hole_slice] = 0.0
 
-    wire_y, wire_x = height // 2, width // 2
-    sam2_prob[wire_y, wire_x] = 0.0
-    near_adv[wire_y, wire_x] = 0.06
-    bg_res[wire_y, wire_x] = 0.80
-    near_res[wire_y, wire_x] = 0.90
-    support[wire_y, wire_x] = 0.0
+    pin_y, pin_x = height // 2, width // 2
+    sam2_prob[pin_y, pin_x] = 0.96
+    near_adv[pin_y, pin_x] = -0.06
+    bg_res[pin_y, pin_x] = 0.01
+    near_res[pin_y, pin_x] = 0.0
 
-    table_y, table_x = (3 * height) // 4, (3 * width) // 4
-    sam2_prob[table_y, table_x] = 0.95
-    near_adv[table_y, table_x] = 0.05
-    bg_res[table_y, table_x] = 0.50
-    near_res[table_y, table_x] = 0.85
-    support[table_y, table_x] = 0.95
+    spike_y, spike_x = 1, width - 2
+    sam2_prob[spike_y, spike_x] = 0.0
+    near_adv[spike_y, spike_x] = 0.06
+    bg_res[spike_y, spike_x] = 0.80
+    near_res[spike_y, spike_x] = 0.95
+
+    table_slice = (slice(height - 5, height - 1), slice(width - 5, width - 1))
+    sam2_prob[table_slice] = 0.95
+    support[table_slice] = 0.95
 
     fused = prune_sam2_mask_with_4d_physics(
         sam2_prob=sam2_prob,
@@ -131,9 +133,10 @@ def test_hypothesis_4d_hole_pruning_and_fine_union_invariants(
     assert float(fused.min()) >= 0.0
     assert float(fused.max()) <= 1.0
 
-    assert float(fused[hole_y, hole_x]) <= 0.02
-    assert float(fused[wire_y, wire_x]) >= 0.85
-    assert float(fused[table_y, table_x]) <= 0.02
+    assert float(fused[hole_slice].mean()) <= 0.02
+    assert float(fused[pin_y, pin_x]) >= 0.90
+    assert float(fused[spike_y, spike_x]) <= 0.02
+    assert float(fused[table_slice].mean()) <= 0.02
 
 
 @given(
