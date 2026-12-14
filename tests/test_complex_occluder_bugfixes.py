@@ -8,6 +8,7 @@ import pytest
 import torch
 from hypothesis import given, settings
 from hypothesis import strategies as st
+from scipy import ndimage
 
 from adapters.depth_model import DepthAnythingV2Adapter
 from adapters.filesystem import FileSystemSceneReader
@@ -379,9 +380,14 @@ def test_repro_real_epfl_complex_occluder_bugfixes() -> None:
         ground_bf[int(0.82 * h_bf) :, : int(0.40 * w_bf)] = True
 
         assert float(fg_bf[ul_posts].mean()) >= 0.55
-        assert float(fg_bf[r_slits].mean()) <= 0.20
+        assert float(fg_bf[r_slits].mean()) <= 0.12
         assert float(fg_bf[r_bars].mean()) >= 0.85
         assert float(fg_bf[ground_bf].mean()) <= 0.05
+        glass_window = fg_bf[60:95, 318:344]
+        assert float(glass_window.mean()) <= 0.05
+        bf_lbl, bf_n = ndimage.label(fg_bf)
+        bf_small = int((np.bincount(bf_lbl.ravel())[1:] < 64).sum()) if bf_n else 0
+        assert bf_small <= 15
 
         rgb_sf = reader.read_view("epfl_spear_fence_1", ViewCoord(CENTER_INDEX, CENTER_INDEX))
         mono_sf = depth_est.predict_closeness(rgb_sf)
@@ -432,6 +438,9 @@ def test_repro_real_epfl_complex_occluder_bugfixes() -> None:
         assert float(fg_sf[mid_bar].mean()) >= 0.50
         assert float(fg_sf[pink_house].mean()) <= 0.20
         assert float(fg_sf[car].mean()) <= 0.25
+        sf_lbl, sf_n = ndimage.label(fg_sf)
+        sf_small = int((np.bincount(sf_lbl.ravel())[1:] < 64).sum()) if sf_n else 0
+        assert sf_small <= 15
     finally:
         sam2.release()
         depth_est.release()
@@ -493,3 +502,198 @@ def test_hypothesis_color_aware_slit_pruning_protects_uniform_bars(
     thick_bar[4 : height - 4, 2 : max(4, slit_x0 - 3)] = True
     assert float(fused[thick_bar].mean()) >= 0.90
     assert float(fused[slit_mask].mean()) <= 0.25
+
+
+def test_repro_enclosed_bg_wall_and_glass_pruned_and_prompted() -> None:
+    height, width = 128, 160
+    yy, xx = np.meshgrid(np.arange(height), np.arange(width), indexing="ij")
+
+    frame = (
+        ((yy >= 20) & (yy < 30) & (xx >= 20) & (xx < 140))
+        | ((yy >= 98) & (yy < 108) & (xx >= 20) & (xx < 140))
+        | ((yy >= 20) & (yy < 108) & (xx >= 20) & (xx < 30))
+        | ((yy >= 20) & (yy < 108) & (xx >= 130) & (xx < 140))
+    )
+    enclosed_wall = (yy >= 30) & (yy < 98) & (xx >= 30) & (xx < 130)
+
+    rgb = np.full((height, width, 3), 205, dtype=np.uint8)
+    rgb[enclosed_wall] = np.array([180, 185, 175], dtype=np.uint8)
+    rgb[frame] = np.array([18, 18, 20], dtype=np.uint8)
+
+    disparity_full = np.zeros((height, width), dtype=np.float32)
+    disparity_full[frame] = 0.45
+    mono = np.full((height, width), 0.12, dtype=np.float32)
+    mono[frame] = 0.88
+    near_adv = np.full((height, width), -0.02, dtype=np.float32)
+    near_adv[frame] = 0.04
+    near_adv[enclosed_wall] = -0.004
+    bg_res = np.full((height, width), 0.04, dtype=np.float32)
+    bg_res[frame] = 0.42
+    bg_res[enclosed_wall] = 0.08
+    near_res = np.zeros((height, width), dtype=np.float32)
+    near_res[frame] = 0.50
+    support = np.zeros((height, width), dtype=np.float32)
+
+    prompts = extract_sam2_prompts(
+        suppressed_closeness=mono,
+        near_residual=near_res,
+        bg_refocus_residual=bg_res,
+        near_cost_advantage=near_adv,
+        support_plane_suppression=support,
+    )
+    neg_pts = [
+        (int(round(x)), int(round(y)))
+        for (x, y), lbl in zip(prompts.point_coords, prompts.point_labels, strict=True)
+        if lbl == 0
+    ]
+    assert any(enclosed_wall[py, px] for px, py in neg_pts)
+
+    seg = segment_center_occlusion(
+        center_rgb_u8=rgb,
+        disparity_full=disparity_full,
+        mono_closeness=mono,
+        device=torch.device("cpu"),
+        bg_disparity=0.0,
+        bg_refocus_residual=bg_res,
+        near_residual=near_res,
+        near_cost_advantage=near_adv,
+        support_plane_suppression=support,
+        sam2_segmenter=_SolidBlobSam2Stub(frame | enclosed_wall),
+    )
+    fg_out = seg.binary_mask_u8 > 0
+    assert float(fg_out[enclosed_wall].mean()) < 0.10
+    assert float(fg_out[frame].mean()) > 0.85
+
+
+def test_repro_no_scattered_speckles_or_tiny_holes_on_solid_object() -> None:
+    height, width = 128, 128
+    yy, xx = np.meshgrid(np.arange(height), np.arange(width), indexing="ij")
+    solid_obj = ((yy - 64) ** 2 + (xx - 64) ** 2) <= (38**2)
+
+    rgb = np.full((height, width, 3), 24, dtype=np.uint8)
+    rgb[solid_obj] = np.array([150, 80, 95], dtype=np.uint8)
+
+    disparity_full = np.zeros((height, width), dtype=np.float32)
+    disparity_full[solid_obj] = 0.55
+    mono = np.full((height, width), 0.10, dtype=np.float32)
+    mono[solid_obj] = 0.88
+    near_adv = np.full((height, width), -0.03, dtype=np.float32)
+    near_adv[solid_obj] = 0.03
+    bg_res = np.full((height, width), 0.03, dtype=np.float32)
+    bg_res[solid_obj] = 0.35
+    near_res = np.zeros((height, width), dtype=np.float32)
+    near_res[solid_obj] = 0.45
+    support = np.zeros((height, width), dtype=np.float32)
+
+    for cy, cx in ((50, 52), (66, 74), (78, 56)):
+        patch = (yy >= cy) & (yy < cy + 6) & (xx >= cx) & (xx < cx + 6)
+        near_adv[patch] = -0.045
+        bg_res[patch] = 0.03
+    for cy, cx in ((10, 14), (108, 104)):
+        spike = (yy >= cy) & (yy < cy + 5) & (xx >= cx) & (xx < cx + 5)
+        near_res[spike] = 0.85
+        near_adv[spike] = 0.05
+
+    seg = segment_center_occlusion(
+        center_rgb_u8=rgb,
+        disparity_full=disparity_full,
+        mono_closeness=mono,
+        device=torch.device("cpu"),
+        bg_disparity=0.0,
+        bg_refocus_residual=bg_res,
+        near_residual=near_res,
+        near_cost_advantage=near_adv,
+        support_plane_suppression=support,
+        sam2_segmenter=_SolidBlobSam2Stub(solid_obj),
+    )
+    fg_out = seg.binary_mask_u8 > 0
+    _, n_fg = ndimage.label(fg_out)
+    bg_lbl, n_bg = ndimage.label(~fg_out)
+    border_ids = set(
+        np.unique(np.concatenate([bg_lbl[0, :], bg_lbl[-1, :], bg_lbl[:, 0], bg_lbl[:, -1]]))
+    )
+    internal_holes = sum(1 for cid in range(1, n_bg + 1) if cid not in border_ids)
+    assert n_fg == 1
+    assert internal_holes == 0
+    assert float(fg_out[solid_obj].mean()) > 0.95
+    assert float(fg_out[~solid_obj].mean()) < 0.02
+
+
+class _PromptAwareWireSam2Stub:
+    def __init__(self, wire_mask: np.ndarray) -> None:
+        self._wire_mask = wire_mask
+
+    def _predict(
+        self,
+        point_coords: Sequence[tuple[float, float]],
+        point_labels: Sequence[int],
+    ) -> Float32Array:
+        h, w = self._wire_mask.shape
+        yy, xx = np.meshgrid(np.arange(h), np.arange(w), indexing="ij")
+        out = np.full((h, w), 0.02, dtype=np.float32)
+        for (px, py), lbl in zip(point_coords, point_labels, strict=True):
+            if int(lbl) == 1:
+                near = ((xx - px) ** 2 + (yy - py) ** 2) <= (18**2)
+                out = np.where(self._wire_mask & near, np.float32(0.95), out)
+        return out
+
+    def predict_mask_probability(
+        self,
+        image_rgb: UInt8Image,
+        point_coords: Sequence[tuple[float, float]],
+        point_labels: Sequence[int],
+        box_xyxy: tuple[float, float, float, float] | None = None,
+    ) -> Float32Array:
+        return self._predict(point_coords, point_labels)
+
+    def predict_mask_candidates(
+        self,
+        image_rgb: UInt8Image,
+        point_coords: Sequence[tuple[float, float]],
+        point_labels: Sequence[int],
+        box_xyxy: tuple[float, float, float, float] | None = None,
+    ) -> list[tuple[Float32Array, float]]:
+        return [(self._predict(point_coords, point_labels), 0.90)]
+
+
+def test_repro_thin_continuous_wire_endpoint_extension_prompting() -> None:
+    height, width = 96, 160
+    yy, xx = np.meshgrid(np.arange(height), np.arange(width), indexing="ij")
+    wire_all = (yy >= 46) & (yy < 50) & (xx >= 20) & (xx < 140)
+    wire_left = wire_all & (xx < 75)
+    wire_right = wire_all & (xx >= 80)
+
+    rgb = np.full((height, width, 3), 215, dtype=np.uint8)
+    rgb[wire_all] = np.array([25, 25, 28], dtype=np.uint8)
+
+    disparity_full = np.zeros((height, width), dtype=np.float32)
+    disparity_full[wire_left] = 0.40
+    disparity_full[wire_right] = 0.08
+    mono = np.full((height, width), 0.10, dtype=np.float32)
+    mono[wire_left] = 0.85
+    mono[wire_right] = 0.14
+    near_adv = np.full((height, width), -0.02, dtype=np.float32)
+    near_adv[wire_left] = 0.03
+    near_adv[wire_right] = 0.005
+    bg_res = np.full((height, width), 0.02, dtype=np.float32)
+    bg_res[wire_left] = 0.35
+    bg_res[wire_right] = 0.10
+    near_res = np.zeros((height, width), dtype=np.float32)
+    support = np.zeros((height, width), dtype=np.float32)
+
+    seg = segment_center_occlusion(
+        center_rgb_u8=rgb,
+        disparity_full=disparity_full,
+        mono_closeness=mono,
+        device=torch.device("cpu"),
+        bg_disparity=0.0,
+        bg_refocus_residual=bg_res,
+        near_residual=near_res,
+        near_cost_advantage=near_adv,
+        support_plane_suppression=support,
+        sam2_segmenter=_PromptAwareWireSam2Stub(wire_all),
+    )
+    fg_out = seg.binary_mask_u8 > 0
+    assert float(fg_out[wire_left].mean()) > 0.75
+    assert float(fg_out[wire_right].mean()) > 0.65
+    assert float(fg_out[~wire_all].mean()) < 0.03
